@@ -96,14 +96,27 @@ async fn main() -> io::Result<()> {
     // The pool hides why a connection failed behind a timeout after 30 seconds,
     // so open one connection directly first to report the actual error at once.
     #[cfg(feature = "sqlite")]
-    if let Err(err) = connect_sqlite(&CONFIG.database_url).await {
-        log::error!(
-            "Could not open the database at {}: {err}. Check that the database and its \
-             directory are writable by the user the server runs as (uid 10001 in the \
-             Docker image).",
-            CONFIG.database_url
-        );
-        std::process::exit(1);
+    match connect_sqlite(&CONFIG.database_url).await {
+        Err(err) => {
+            log::error!(
+                "Could not open the database at {}: {err}. Check that the database and its \
+                 directory are writable by the user the server runs as (uid 10001 in the \
+                 Docker image).",
+                CONFIG.database_url
+            );
+            std::process::exit(1);
+        }
+        Ok(mut conn) => {
+            // Event retention reads payload sizes with octet_length().
+            if conn
+                .batch_execute("SELECT octet_length('');")
+                .await
+                .is_err()
+            {
+                log::error!("The server requires SQLite 3.43 or later.");
+                std::process::exit(1);
+            }
+        }
     }
 
     // initialize DB pool outside `HttpServer::new` so that it is shared across all workers

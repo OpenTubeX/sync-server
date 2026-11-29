@@ -63,7 +63,9 @@ are padded in smaller blocks, so their number and size show roughly how much
 changed.
 
 **Activity and device request metadata.** An event ID, the creation and expiry
-times, and for device requests, the receiving device's ID.
+times, the padded size, and for device requests, the receiving device's ID.
+Newer clients pad these in 1 KiB blocks instead of 64 KiB, so their size shows
+roughly how much changed.
 
 **Device pairing.** While you pair a device, the server keeps a one-time session
 ID, a SHA-256 hash of the receiving device's token, its public key and device
@@ -132,7 +134,7 @@ it.
 | --- | --- |
 | Account and synced collections | You delete the items or your account |
 | Signed-in devices | The one-year sign-in token expires |
-| Activity records | 30 days, and only the latest 100 batches per account |
+| Activity records | 30 days, and only the latest 100 batches within 1 MiB per account |
 | Device requests | The receiving device acknowledges it, or 24 hours pass; at most 100 pending per account |
 | Device pairing | Pairing completes or is cancelled, or two minutes pass |
 | Request logs | Up to seven days |
