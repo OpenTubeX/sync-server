@@ -154,8 +154,9 @@ again. Changing your password gives the device you used a new token and signs
 out every other session, including sessions the server has not seen yet.
 
 The server creates a database backup every day. It keeps the five most recent
-backups itself, and the backup provider keeps encrypted copies of the last 30.
-Safety copies made during migrations or restores are kept for up to 30 days.
+backups itself. The backup provider keeps encrypted copies of the last nine,
+plus weekly snapshots of its storage for three weeks, so no copy there is older
+than 30 days. Safety copies made during migrations or restores are kept for up to 30 days.
 Deleted data may remain in backups until these periods end, or longer when the
 law requires it.
 
