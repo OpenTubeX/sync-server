@@ -1,6 +1,6 @@
 # OpenTubeX Sync Server Privacy Policy
 
-Last updated: November 1, 2026
+Last updated: November 29, 2026
 
 This policy applies to the public OpenTubeX sync server at
 [sync.opentubex.org](https://sync.opentubex.org), also accessible through
@@ -103,10 +103,16 @@ decisions with legal or similarly significant effects.
 
 ## Sharing and transfers
 
-The application and database run on a privately managed server. Cloudflare,
-Inc. provides DNS, reverse-proxy, DDoS protection, and tunnel services through
-its global network. Cloudflare therefore processes connection information and
-HTTP traffic as a service provider; encrypted sync payloads remain ciphertext.
+The application and database run on a virtual server rented from
+[netcup GmbH](https://www.netcup.com/en/contact/data-privacy) in Germany,
+which processes the stored data and connection information as a hosting
+provider. Encrypted database backups are stored with
+[Hetzner Online GmbH](https://www.hetzner.com/legal/privacy-policy) in the EU.
+Backups are encrypted on the server before upload, so Hetzner cannot read them.
+Cloudflare, Inc. provides DNS, reverse-proxy, DDoS protection, and tunnel
+services through its global network. Cloudflare therefore processes connection
+information and HTTP traffic as a service provider; encrypted sync payloads
+remain ciphertext.
 Its policy states that information is stored primarily in the United States
 and the EEA and may be processed globally.
 
@@ -148,9 +154,10 @@ and revokes every previous session, including concurrent logins and legacy token
 that the server has not seen yet.
 
 - Request logs are retained for up to seven days.
-- A database backup is created daily, with the seven most recent backups
-  retained. Temporary migration or restore safety copies are retained for up
-  to 30 days.
+- A database backup is created daily. The five most recent backups are kept
+  on the server, and encrypted copies of the last 30 daily backups are kept
+  with the backup provider. Temporary migration or restore safety copies are
+  retained for up to 30 days.
 
 Deleted data may remain in these backups until the applicable retention period
 ends, or longer when required by law.
