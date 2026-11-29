@@ -393,8 +393,9 @@ With `live_sync`:
   requests from other devices, such as opening a video.
 - `POST /v1/encrypted_sync/events` sends an encrypted request to another
   device, and `DELETE /v1/encrypted_sync/events/{id}` acknowledges one.
-- Event payloads are limited to 256 KiB, and an account can have up to 100
-  pending device requests.
+- Event payloads are limited to 256 KiB. An account keeps its newest 100
+  activity records within 1 MiB for 30 days, and up to 100 pending device
+  requests for 24 hours.
 
 ### Account sessions
 

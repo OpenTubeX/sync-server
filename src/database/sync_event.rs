@@ -4,7 +4,18 @@ use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 
 pub const MAX_EVENT_BYTES: usize = 256 * 1024;
+/// Released clients pad each activity event to 64 KiB, which they upload as
+/// 87,610 bytes, while it usually holds a few hundred bytes. Their newest
+/// events up to this size stay, about 11, while the 100 newest events of
+/// clients that pad events in smaller blocks fit.
+pub const MAX_ACTIVITY_BYTES: usize = 1024 * 1024;
 const DAY: i64 = 24 * 60 * 60 * 1000;
+
+diesel::define_sql_function! {
+    /// Reads the stored length from the row header, without loading the
+    /// payload from its overflow pages (SQLite 3.43 or later).
+    fn octet_length(text: diesel::sql_types::Text) -> diesel::sql_types::Integer;
+}
 
 #[derive(Debug, Clone, Queryable, Selectable, Insertable, serde::Serialize, utoipa::ToSchema)]
 #[diesel(table_name = crate::schema::sync_event)]
@@ -46,21 +57,6 @@ pub async fn append(
             ));
         }
     }
-    let retained: Vec<String> = sync_event
-        .filter(account_id.eq(owner))
-        .filter(recipient.eq(target))
-        .order((created_at.desc(), id.desc()))
-        .offset(99)
-        .select(id)
-        .load(conn)
-        .await?;
-    diesel::delete(
-        sync_event
-            .filter(account_id.eq(owner))
-            .filter(id.eq_any(retained)),
-    )
-    .execute(conn)
-    .await?;
     diesel::insert_into(sync_event)
         .values(SyncEvent {
             id: uuid::Uuid::now_v7().to_string(),
@@ -72,6 +68,33 @@ pub async fn append(
         })
         .execute(conn)
         .await?;
+    // A delayed upload can be older than events stored since, so keep the newest.
+    if target.is_empty() {
+        let newest: Vec<(String, i32)> = sync_event
+            .filter(account_id.eq(owner))
+            .filter(recipient.eq(""))
+            .order((created_at.desc(), id.desc()))
+            .select((id, octet_length(payload)))
+            .load(conn)
+            .await?;
+        let mut kept_bytes = 0;
+        let removed: Vec<String> = newest
+            .into_iter()
+            .enumerate()
+            .skip_while(|(index, (_, bytes))| {
+                kept_bytes += usize::try_from(*bytes).unwrap_or(usize::MAX);
+                *index < 100 && kept_bytes <= MAX_ACTIVITY_BYTES
+            })
+            .map(|(_, (event, _))| event)
+            .collect();
+        diesel::delete(
+            sync_event
+                .filter(account_id.eq(owner))
+                .filter(id.eq_any(removed)),
+        )
+        .execute(conn)
+        .await?;
+    }
     Ok(())
 }
 
@@ -163,7 +186,7 @@ mod tests {
         conn.spawn_blocking(|conn| {
             conn.run_pending_migrations(MIGRATIONS).unwrap();
             conn.batch_execute(
-                "INSERT INTO account (id, name_hash) VALUES ('a', 'a'), ('b', 'b');",
+                "INSERT INTO account (id, name_hash) VALUES ('a', 'a'), ('b', 'b'), ('c', 'c');",
             )?;
             Ok(())
         })
@@ -255,6 +278,40 @@ mod tests {
                 .len(),
             100
         );
+        // Activity that released clients pad to 64 KiB stays within a byte
+        // budget, newest first, while device requests are only counted.
+        let padded = "E".repeat(87_610);
+        for offset in 0..20 {
+            append(&mut conn, "c", "", &padded, now + offset)
+                .await
+                .unwrap();
+            append(&mut conn, "c", "phone", &padded, now + offset)
+                .await
+                .unwrap();
+        }
+        let events = list(&mut conn, "c", "laptop", "", now + 20).await.unwrap();
+        assert_eq!(events.len(), MAX_ACTIVITY_BYTES / padded.len());
+        assert_eq!(events[0].created_at, now + 19);
+        // An upload delayed past newer ones does not evict them.
+        append(&mut conn, "c", "", &padded, now).await.unwrap();
+        let delayed = list(&mut conn, "c", "laptop", "", now + 20).await.unwrap();
+        assert_eq!(
+            delayed.iter().map(|event| &event.id).collect::<Vec<_>>(),
+            events.iter().map(|event| &event.id).collect::<Vec<_>>()
+        );
+        append(&mut conn, "c", "", "activity", now + 20)
+            .await
+            .unwrap();
+        let events = list(&mut conn, "c", "laptop", "", now + 20).await.unwrap();
+        assert_eq!(events.len(), MAX_ACTIVITY_BYTES / padded.len() + 1);
+        assert_eq!(events[0].payload, "activity");
+        assert_eq!(
+            list(&mut conn, "c", "phone", "", now + 20)
+                .await
+                .unwrap()
+                .len(),
+            events.len() + 20
+        );
         assert!(
             list(&mut conn, "a", "phone", "", now + 31 * DAY)
                 .await
@@ -344,8 +401,10 @@ mod tests {
         .unwrap();
         let padded = "E".repeat(87_610);
         let now = 10 * DAY;
-        // Below the retention limit, so the next append deletes none of them.
-        for index in 0..99 {
+        // As many as the retention limits keep, so the next append deletes
+        // none of them and only reads their stored length.
+        let stored = MAX_ACTIVITY_BYTES / padded.len();
+        for index in 0..stored as i64 {
             append(&mut conn, "a", "", &padded, now - 1000 + index)
                 .await
                 .unwrap();
@@ -368,13 +427,13 @@ mod tests {
                 cut += 1;
             }
         }
-        assert!(cut >= 99 * 20, "only {cut} overflow pages found");
+        assert!(cut >= stored * 20, "only {cut} overflow pages found");
         std::fs::write(&database.url, file).unwrap();
 
         let mut conn = database.connect_without_waiting().await;
         assert_eq!(
             event_ids(&mut conn, "a", "phone", now).await.unwrap().len(),
-            99
+            stored
         );
         assert!(
             list(&mut conn, "a", "phone", &newest, now)
