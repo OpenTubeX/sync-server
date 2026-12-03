@@ -30,12 +30,17 @@ pub enum ClaimResult {
     LimitExceeded,
 }
 
+/// Delete expired pairings and the account sessions still waiting on them.
+///
+/// The transaction writes first: SQLite gives a deferred transaction that has
+/// already read `SQLITE_BUSY` at once when another connection holds the write
+/// lock, without waiting for the busy timeout. Callers in a transaction must
+/// likewise call this before reading.
 pub async fn delete_expired(conn: &mut DbConnection, now: i64) -> Result<usize, DbError> {
     conn.transaction(async |conn| {
-        let expired_ids = pairing_session
-            .filter(expires_at.le(now))
-            .select(id)
-            .load::<String>(conn)
+        let expired_ids = diesel::delete(pairing_session.filter(expires_at.le(now)))
+            .returning(id)
+            .get_results::<String>(conn)
             .await?;
         if expired_ids.is_empty() {
             return Ok(0);
@@ -47,9 +52,7 @@ pub async fn delete_expired(conn: &mut DbConnection, now: i64) -> Result<usize, 
         )
         .execute(conn)
         .await?;
-        diesel::delete(pairing_session.filter(id.eq_any(expired_ids)))
-            .execute(conn)
-            .await
+        Ok(expired_ids.len())
     })
     .await
 }
@@ -320,6 +323,34 @@ mod tests {
         .await
         .unwrap();
         conn
+    }
+
+    /// SQLite returns BUSY at once, ignoring the busy timeout, when a deferred
+    /// transaction that already read tries to start writing. Pairing writes
+    /// must take the write lock first so they wait for other writers instead.
+    #[actix_rt::test]
+    async fn create_waits_for_a_concurrent_writer() {
+        use diesel_async::SimpleAsyncConnection;
+
+        let (database, mut writer) = crate::database::TestFileDatabase::new().await;
+        let mut conn = database.connect_without_waiting().await;
+        conn.batch_execute("PRAGMA busy_timeout = 30000;")
+            .await
+            .unwrap();
+        writer.batch_execute("BEGIN IMMEDIATE;").await.unwrap();
+
+        let mut pending = Box::pin(async move {
+            let request = session("pending", 300);
+            create(&mut conn, &request, 100).await
+        });
+        assert!(
+            actix_rt::time::timeout(std::time::Duration::from_millis(200), &mut pending)
+                .await
+                .is_err(),
+            "create must wait for the write lock, not fail"
+        );
+        writer.batch_execute("COMMIT;").await.unwrap();
+        assert_eq!(pending.await.unwrap(), CreateResult::Created);
     }
 
     fn session(id: &str, expires_at: i64) -> PairingSession {
