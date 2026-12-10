@@ -138,7 +138,7 @@ async fn main() -> io::Result<()> {
         init_oidc(oidc).await;
     }
 
-    log::info!("starting HTTP server at http://localhost:8080");
+    log::info!("starting HTTP server at http://localhost:{}", CONFIG.port);
 
     // Built once and shared, because the closure below runs per worker. Building
     // it inside would give each worker separate counters, multiplying the
@@ -171,7 +171,7 @@ async fn main() -> io::Result<()> {
                 CONFIG.trusted_proxy_hops,
             ))
     })
-    .bind(("0.0.0.0", 8080))?
+    .bind(("0.0.0.0", CONFIG.port))?
     .run()
     .await
 }

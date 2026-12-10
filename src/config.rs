@@ -10,6 +10,10 @@ const fn default_proxy_hops() -> usize {
     1
 }
 
+const fn default_port() -> u16 {
+    8080
+}
+
 /// Minimum length for any configured secret.
 const MIN_SECRET_LENGTH: usize = 32;
 
@@ -92,6 +96,9 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub validate_submitted_metadata: bool,
     pub database_url: String,
+    /// TCP port the HTTP server listens on, on all interfaces.
+    #[serde(default = "default_port")]
+    pub port: u16,
     #[serde(default)]
     pub privacy_policy_url: Option<String>,
     #[serde(default)]
@@ -148,6 +155,11 @@ impl Config {
 
         if self.database_url.trim().is_empty() {
             errors.push(ConfigValidationError::InvalidUrl("database_url"));
+        }
+
+        // Port 0 would bind a random port that clients can't know.
+        if self.port == 0 {
+            errors.push(ConfigValidationError::InvalidPort);
         }
 
         if errors.is_empty() {
@@ -210,6 +222,8 @@ pub enum ConfigValidationError {
     InvalidUrl(&'static str),
     #[error("`privacy_policy_url` must be an absolute HTTP(S) URL without credentials")]
     InvalidPrivacyPolicyUrl,
+    #[error("`port` must be between 1 and 65535")]
+    InvalidPort,
 }
 
 fn is_placeholder(value: &str) -> bool {
@@ -242,6 +256,7 @@ mod tests {
             allow_registration: true,
             validate_submitted_metadata: true,
             database_url: "./db.sqlite".to_owned(),
+            port: 8080,
             privacy_policy_url: None,
             migration_approval: None,
             oidc: None,
@@ -332,6 +347,7 @@ mod tests {
     fn all_errors_are_reported_together() {
         let mut config = config_with("changeme", None);
         config.database_url = String::new();
+        config.port = 0;
         config.oidc = Some(OidcConfig {
             provider_url: "not a url".to_owned(),
             client_id: "changeme".to_owned(),
@@ -349,6 +365,7 @@ mod tests {
                 ConfigValidationError::InvalidUrl("oidc.provider_url"),
                 ConfigValidationError::InvalidUrl("oidc.app_url"),
                 ConfigValidationError::InvalidUrl("database_url"),
+                ConfigValidationError::InvalidPort,
             ])
         );
     }
@@ -389,6 +406,7 @@ mod tests {
             ("DATABASE_URL", "./data/db.sqlite"),
             ("ALLOW_REGISTRATION", "false"),
             ("TRUSTED_PROXY_HOPS", "2"),
+            ("PORT", "8180"),
             ("OIDC__PROVIDER_URL", "https://auth.example.com"),
             ("OIDC__CLIENT_ID", "sync-server"),
             ("OIDC__CLIENT_SECRET", STRONG),
@@ -404,6 +422,7 @@ mod tests {
         assert_eq!(config.database_url, "./data/db.sqlite");
         assert!(!config.allow_registration);
         assert_eq!(config.trusted_proxy_hops, 2);
+        assert_eq!(config.port, 8180);
         let oidc = config.oidc.expect("OIDC__* variables should set `oidc`");
         assert_eq!(oidc.provider_url, "https://auth.example.com");
         assert_eq!(oidc.client_id, "sync-server");
@@ -442,6 +461,7 @@ mod tests {
             .try_deserialize()
             .unwrap();
 
+        assert_eq!(config.port, 8080);
         let oidc = config.oidc.unwrap();
         assert_eq!(oidc.client_id, "from-env");
         assert_eq!(oidc.client_secret, "from-file");

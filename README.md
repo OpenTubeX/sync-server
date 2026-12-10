@@ -98,6 +98,7 @@ the names with `__`, e.g. `OIDC__CLIENT_ID` for `client_id` in `[oidc]`.
 | Option                        | Description                                                                          | Default      |
 | ----------------------------- | ------------------------------------------------------------------------------------ | ------------ |
 | `database_url`                | Database connection string, e.g. `./data/db.sqlite`                                  | required     |
+| `port`                        | TCP port the server listens on, on all interfaces. See below for Docker              | `8080`       |
 | `secret_key`                  | Signs authentication tokens. At least 32 bytes                                       | required     |
 | `username_secret`             | Derives account name hashes. See [Secrets](#secrets)                                 | `secret_key` |
 | `trust_forwarded_for`         | Take client addresses from `X-Forwarded-For`. See [Reverse proxy](#reverse-proxy)    | `false`      |
@@ -107,6 +108,9 @@ the names with `__`, e.g. `OIDC__CLIENT_ID` for `client_id` in `[oidc]`.
 | `privacy_policy_url`          | HTTP(S) URL without credentials, shown to clients through `/health`                  | none         |
 | `migration_approval`          | Pending migration versions to apply. See [Database migrations](#database-migrations) | none         |
 | `oidc`                        | OpenID Connect login. See [OIDC](#oidc)                                              | disabled     |
+
+With Docker, the container side of the port mapping must match `port`. For example,
+with `PORT=18180`, publish `"127.0.0.1:18180:18180"`. The host side can differ.
 
 ### Secrets
 
