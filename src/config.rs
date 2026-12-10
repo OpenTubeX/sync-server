@@ -157,6 +157,11 @@ impl Config {
             errors.push(ConfigValidationError::InvalidUrl("database_url"));
         }
 
+        // Port 0 would bind a random port that clients can't know.
+        if self.port == 0 {
+            errors.push(ConfigValidationError::InvalidPort);
+        }
+
         if errors.is_empty() {
             Ok(())
         } else {
@@ -217,6 +222,8 @@ pub enum ConfigValidationError {
     InvalidUrl(&'static str),
     #[error("`privacy_policy_url` must be an absolute HTTP(S) URL without credentials")]
     InvalidPrivacyPolicyUrl,
+    #[error("`port` must be between 1 and 65535")]
+    InvalidPort,
 }
 
 fn is_placeholder(value: &str) -> bool {
@@ -340,6 +347,7 @@ mod tests {
     fn all_errors_are_reported_together() {
         let mut config = config_with("changeme", None);
         config.database_url = String::new();
+        config.port = 0;
         config.oidc = Some(OidcConfig {
             provider_url: "not a url".to_owned(),
             client_id: "changeme".to_owned(),
@@ -357,6 +365,7 @@ mod tests {
                 ConfigValidationError::InvalidUrl("oidc.provider_url"),
                 ConfigValidationError::InvalidUrl("oidc.app_url"),
                 ConfigValidationError::InvalidUrl("database_url"),
+                ConfigValidationError::InvalidPort,
             ])
         );
     }

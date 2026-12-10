@@ -98,7 +98,7 @@ the names with `__`, e.g. `OIDC__CLIENT_ID` for `client_id` in `[oidc]`.
 | Option                        | Description                                                                          | Default      |
 | ----------------------------- | ------------------------------------------------------------------------------------ | ------------ |
 | `database_url`                | Database connection string, e.g. `./data/db.sqlite`                                  | required     |
-| `port`                        | TCP port the server listens on, on all interfaces                                    | `8080`       |
+| `port`                        | TCP port the server listens on, on all interfaces. With Docker, publish this port    | `8080`       |
 | `secret_key`                  | Signs authentication tokens. At least 32 bytes                                       | required     |
 | `username_secret`             | Derives account name hashes. See [Secrets](#secrets)                                 | `secret_key` |
 | `trust_forwarded_for`         | Take client addresses from `X-Forwarded-For`. See [Reverse proxy](#reverse-proxy)    | `false`      |
