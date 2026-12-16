@@ -88,6 +88,8 @@ pub(crate) fn sync_capabilities() -> SyncCapabilities {
         external_media_positions: 1,
         seen_rss_items: 1,
         notification_dismissals: 1,
+        search_history: 1,
+        comment_pins: 1,
         sync_deletions: 1,
         live_sync: 1,
         collection_changes: 1,
@@ -96,7 +98,7 @@ pub(crate) fn sync_capabilities() -> SyncCapabilities {
 }
 
 /// Collections that a separate profile keeps for itself, as `<base>.<scope>`.
-const SCOPED_COLLECTIONS: [&str; 7] = [
+const SCOPED_COLLECTIONS: [&str; 9] = [
     "history",
     "playlists",
     "subscriptions",
@@ -104,6 +106,8 @@ const SCOPED_COLLECTIONS: [&str; 7] = [
     "playlistBookmarks",
     "seenVideos",
     "seenPosts",
+    "searchHistory",
+    "commentPins",
 ];
 /// Clients hex-encode the profile ID, which has at most 64 bytes.
 const MAX_SCOPE_LENGTH: usize = 128;
@@ -131,6 +135,10 @@ fn collection_limit(collection: &str) -> HandlerResult<usize> {
         "settings" => Ok(2 * MEBIBYTE),
         // Keys of the notifications read or removed on any device, capped by clients.
         "notificationDismissals" => Ok(2 * MEBIBYTE),
+        // Searches and the removals and clears that devices share.
+        "searchHistory" => Ok(8 * MEBIBYTE),
+        // Comments pinned on each video or post, with copies of their text.
+        "commentPins" => Ok(16 * MEBIBYTE),
         // `playbackSpeeds` remains readable for migration into `settings`.
         "sessions" | "sessionsV2" | "profiles" | "playbackSpeeds" => Ok(8 * MEBIBYTE),
         // Names and colors of the profiles that keep their data separate.
@@ -651,6 +659,10 @@ mod tests {
             2 * MEBIBYTE
         );
         assert_eq!(super::sync_capabilities().notification_dismissals, 1);
+        assert_eq!(collection_limit("searchHistory").unwrap(), 8 * MEBIBYTE);
+        assert_eq!(super::sync_capabilities().search_history, 1);
+        assert_eq!(collection_limit("commentPins").unwrap(), 16 * MEBIBYTE);
+        assert_eq!(super::sync_capabilities().comment_pins, 1);
         assert_eq!(collection_limit("syncDeletions").unwrap(), 16 * MEBIBYTE);
         assert_eq!(super::sync_capabilities().sync_deletions, 1);
         assert_eq!(super::sync_capabilities().live_reminders, 1);
@@ -670,6 +682,11 @@ mod tests {
             16 * MEBIBYTE
         );
         assert_eq!(collection_limit("watchStats.6162").unwrap(), 8 * MEBIBYTE);
+        assert_eq!(
+            collection_limit("searchHistory.6162").unwrap(),
+            8 * MEBIBYTE
+        );
+        assert_eq!(collection_limit("commentPins.6162").unwrap(), 16 * MEBIBYTE);
         for collection in ["playlistBookmarks", "seenVideos", "seenPosts"] {
             assert_eq!(
                 collection_limit(&format!("{collection}.6162")).unwrap(),
