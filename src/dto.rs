@@ -38,6 +38,8 @@ pub struct SyncCapabilities {
     pub external_media_positions: u8,
     pub seen_rss_items: u8,
     pub notification_dismissals: u8,
+    pub search_history: u8,
+    pub comment_pins: u8,
     pub sync_deletions: u8,
     pub live_sync: u8,
     /// Collections accept appended changes and incremental reads.

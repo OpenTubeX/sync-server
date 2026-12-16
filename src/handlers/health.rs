@@ -80,6 +80,8 @@ mod tests {
                 assert_eq!(json["capabilities"]["external_media_positions"], 1);
                 assert_eq!(json["capabilities"]["seen_rss_items"], 1);
                 assert_eq!(json["capabilities"]["notification_dismissals"], 1);
+                assert_eq!(json["capabilities"]["search_history"], 1);
+                assert_eq!(json["capabilities"]["comment_pins"], 1);
                 assert_eq!(json["capabilities"]["sync_deletions"], 1);
                 assert_eq!(json["capabilities"]["separate_profiles"], 2);
                 match &policy {
