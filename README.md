@@ -348,8 +348,10 @@ playlists, seen videos and posts, search history, and comment pins of a separate
 profile in `subscriptions.<scope>`, `history.<scope>`, `playlists.<scope>`,
 `watchStats.<scope>`, `playlistBookmarks.<scope>`, `seenVideos.<scope>`,
 `seenPosts.<scope>`, `searchHistory.<scope>` and `commentPins.<scope>`. Each has the size limit of its base collection.
-`separate_profiles` is `2` on servers that accept all of them; servers that
-report `1` lack the saved playlists and seen marks. `<scope>` is the profile ID in lowercase hex, up to 128
+`separate_profiles` is `2` on servers that accept the saved playlists and seen
+marks; servers that report `1` lack them. The scoped search history and comment
+pins also need `search_history` and `comment_pins`, which servers that predate
+them don't report. `<scope>` is the profile ID in lowercase hex, up to 128
 digits. `separateProfiles` holds the names and colors of these profiles. Older
 clients never read these collections, so they can't mix a separate profile's
 data into their own.
