@@ -47,6 +47,8 @@ pub struct SyncCapabilities {
     /// Separate profiles have their own collections and can delete them. Since
     /// 2, they also keep their own saved playlists and seen videos and posts.
     pub separate_profiles: u8,
+    /// Uploads accept a `write_id`, and clients can ask whether one was saved.
+    pub write_receipts: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -95,6 +97,15 @@ pub struct PutEncryptedSync {
     pub activity: Option<String>,
     pub revision: i64,
     pub payload: String,
+    /// A name the client chose for this upload, so it can ask whether the
+    /// server saved it if the response is lost. See `write_receipts`.
+    pub write_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EncryptedSyncWriteReceipt {
+    /// The revision the upload created.
+    pub revision: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

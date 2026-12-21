@@ -8,7 +8,7 @@ use crate::schema::encrypted_sync::dsl::{
     account_id, base_revision, collection, encrypted_sync, payload as encrypted_payload,
     revision as encrypted_revision,
 };
-use crate::schema::encrypted_sync_change;
+use crate::schema::{encrypted_sync_change, encrypted_sync_write};
 
 /// Appends allowed before a client must upload the full collection again.
 pub const MAX_COLLECTION_CHANGES: i64 = 64;
@@ -19,6 +19,8 @@ const MIN_CHANGE_LOG_BYTES: i64 = 1024 * 1024;
 /// returns, its activity blocks appends again, and its full reads fail until
 /// another device uploads the full collection.
 const APPEND_BLOCKER_IDLE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+/// How long the server keeps the receipt of a named upload.
+pub const WRITE_RECEIPT_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SaveResult {
@@ -275,6 +277,7 @@ pub async fn revisions(
     .collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn save(
     conn: &mut DbConnection,
     owner_id: &str,
@@ -283,6 +286,7 @@ pub async fn save(
     new_payload: &str,
     max_account_bytes: usize,
     activity: Option<(&str, i64)>,
+    write: Option<(&str, i64)>,
 ) -> Result<SaveResult, DbError> {
     conn.transaction(async |conn| {
         use crate::schema::account;
@@ -354,9 +358,69 @@ pub async fn save(
         if let Some((payload, now)) = activity {
             crate::database::sync_event::append(conn, owner_id, "", payload, now).await?;
         }
+        if let Some((write_id, now)) = write {
+            record_write(
+                conn,
+                owner_id,
+                collection_name,
+                write_id,
+                expected_revision + 1,
+                now,
+            )
+            .await?;
+        }
         Ok(SaveResult::Saved)
     })
     .await
+}
+
+/// Record that the upload named `write_id` created `new_revision`, and drop
+/// the account's expired receipts.
+async fn record_write(
+    conn: &mut DbConnection,
+    owner_id: &str,
+    collection_name: &str,
+    write_id: &str,
+    new_revision: i64,
+    now: i64,
+) -> Result<(), DbError> {
+    diesel::delete(
+        encrypted_sync_write::table
+            .filter(encrypted_sync_write::account_id.eq(owner_id))
+            .filter(encrypted_sync_write::created_at.lt(now - WRITE_RECEIPT_RETENTION_MS)),
+    )
+    .execute(conn)
+    .await?;
+    // A client that reuses a name keeps its first receipt.
+    diesel::insert_into(encrypted_sync_write::table)
+        .values((
+            encrypted_sync_write::account_id.eq(owner_id),
+            encrypted_sync_write::collection.eq(collection_name),
+            encrypted_sync_write::id.eq(write_id),
+            encrypted_sync_write::revision.eq(new_revision),
+            encrypted_sync_write::created_at.eq(now),
+        ))
+        .on_conflict_do_nothing()
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// The revision that the upload named `write_id` created, if the server saved it.
+pub async fn find_write(
+    conn: &mut DbConnection,
+    owner_id: &str,
+    collection_name: &str,
+    write_id: &str,
+) -> Result<Option<i64>, DbError> {
+    encrypted_sync_write::table
+        .filter(encrypted_sync_write::account_id.eq(owner_id))
+        .filter(encrypted_sync_write::collection.eq(collection_name))
+        .filter(encrypted_sync_write::id.eq(write_id))
+        .select(encrypted_sync_write::revision)
+        .first(conn)
+        .await
+        .optional()
 }
 
 /// Delete a collection and its appended changes. Returns whether it existed.
@@ -554,6 +618,7 @@ pub async fn append_change(
     max_account_bytes: usize,
     activity: Option<(&str, i64)>,
     now: i64,
+    write_id: Option<&str>,
 ) -> Result<SaveResult, DbError> {
     // Most accounts still have a session that cannot read changes. Answer those
     // without the account lock, which takes the SQLite write lock. Stale
@@ -611,6 +676,17 @@ pub async fn append_change(
 
         if let Some((payload, now)) = activity {
             crate::database::sync_event::append(conn, owner_id, "", payload, now).await?;
+        }
+        if let Some(write_id) = write_id {
+            record_write(
+                conn,
+                owner_id,
+                collection_name,
+                write_id,
+                expected_revision + 1,
+                now,
+            )
+            .await?;
         }
         Ok(SaveResult::Saved)
     })
@@ -856,6 +932,7 @@ mod tests {
             usize::MAX,
             None,
             1_000,
+            None,
         )
         .await
         .unwrap();
@@ -871,6 +948,7 @@ mod tests {
             usize::MAX,
             None,
             1_000,
+            None,
         )
         .await
         .unwrap();
@@ -935,6 +1013,7 @@ mod tests {
                 usize::MAX,
                 None,
                 now,
+                None,
             )
             .await
             .unwrap()
@@ -950,6 +1029,82 @@ mod tests {
         assert_eq!(
             append(&mut conn, 2, now).await,
             super::SaveResult::FullUploadRequired
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[actix_rt::test]
+    async fn appended_changes_leave_receipts_until_they_expire() {
+        use diesel_async::SimpleAsyncConnection;
+
+        use crate::models::EncryptedSync;
+
+        let (_database, mut conn) = crate::database::TestFileDatabase::new().await;
+        conn.batch_execute(
+            "INSERT INTO account (id, name_hash, password_hash, oidc_sub) \
+             VALUES ('account-a', 'hash-a', NULL, NULL);",
+        )
+        .await
+        .unwrap();
+        super::create(
+            &mut conn,
+            &EncryptedSync {
+                account_id: "account-a".to_owned(),
+                collection: "history".to_owned(),
+                revision: 1,
+                payload: "payload".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        let appended = "appended-change-1";
+        let result = super::append_change(
+            &mut conn,
+            "account-a",
+            "history",
+            1,
+            "change",
+            usize::MAX,
+            None,
+            1,
+            Some(appended),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, super::SaveResult::Saved);
+        assert_eq!(
+            super::find_write(&mut conn, "account-a", "history", appended)
+                .await
+                .unwrap(),
+            Some(2)
+        );
+
+        // A later upload drops the receipts that have expired.
+        let later = 2 + super::WRITE_RECEIPT_RETENTION_MS;
+        let result = super::save(
+            &mut conn,
+            "account-a",
+            "history",
+            2,
+            "payload",
+            usize::MAX,
+            None,
+            Some(("full-upload-00001", later)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, super::SaveResult::Saved);
+        assert_eq!(
+            super::find_write(&mut conn, "account-a", "history", appended)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            super::find_write(&mut conn, "account-a", "history", "full-upload-00001")
+                .await
+                .unwrap(),
+            Some(3)
         );
     }
 
@@ -994,6 +1149,7 @@ mod tests {
             usize::MAX,
             None,
             1,
+            None,
         )
         .await
         .unwrap();
@@ -1048,6 +1204,7 @@ mod tests {
             usize::MAX,
             None,
             1,
+            None,
         )
         .await
         .unwrap();

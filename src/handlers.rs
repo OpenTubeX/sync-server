@@ -87,6 +87,8 @@ pub enum HandlerError {
     PairingNotFound,
     #[error("account session not found or expired")]
     AccountSessionNotFound,
+    #[error("no upload with this name was saved")]
+    EncryptedSyncWriteNotFound,
     #[error("pairing session has already changed state")]
     PairingConflict,
     #[error("too many active pairing sessions")]
@@ -135,6 +137,7 @@ impl ResponseError for HandlerError {
             Self::EncryptedSyncRequired => StatusCode::CONFLICT,
             Self::PairingNotFound => StatusCode::NOT_FOUND,
             Self::AccountSessionNotFound => StatusCode::NOT_FOUND,
+            Self::EncryptedSyncWriteNotFound => StatusCode::NOT_FOUND,
             Self::PairingConflict => StatusCode::CONFLICT,
             Self::PairingLimitExceeded => StatusCode::TOO_MANY_REQUESTS,
             Self::YouTubeConnectError => StatusCode::INTERNAL_SERVER_ERROR,

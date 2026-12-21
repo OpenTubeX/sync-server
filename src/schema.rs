@@ -37,6 +37,16 @@ diesel::table! {
 }
 
 diesel::table! {
+    encrypted_sync_write (account_id, collection, id) {
+        account_id -> Text,
+        collection -> Text,
+        id -> Text,
+        revision -> BigInt,
+        created_at -> BigInt,
+    }
+}
+
+diesel::table! {
     pairing_session (id) {
         id -> Text,
         version -> SmallInt,
@@ -174,6 +184,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     channel,
     encrypted_sync,
     encrypted_sync_change,
+    encrypted_sync_write,
     pairing_session,
     playlist,
     playlist_bookmark,
