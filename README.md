@@ -400,8 +400,10 @@ loses the response to such an upload can ask whether the server saved it:
 
 - `GET /v1/encrypted_sync/{collection}/writes/{write_id}` returns the
   `revision` the upload created, or `404` if the server did not save it.
-- The server keeps receipts for 90 days, and deletes them with their
-  collection.
+- Use a new `write_id` for every upload. A reused one keeps the receipt of its
+  first saved upload, so it does not make uploads idempotent.
+- Receipts last at least 90 days. Each named upload removes the account's
+  receipts older than that, and deleting a collection deletes its receipts.
 
 ### Live sync
 
