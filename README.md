@@ -299,6 +299,7 @@ features they can use.
 | `history_page_size`                                                                                                                                                                       | Maximum page size for plaintext watch history                      |
 | `seen_videos`, `seen_posts`, `seen_rss_items`, `watch_stats`, `live_reminders`, `external_media_positions`, `notification_dismissals`, `search_history`, `comment_pins`, `sync_deletions` | The matching [collection](#collections) exists                     |
 | `separate_profiles`                                                                                                                                                                       | [Separate profiles](#separate-profiles) have their own collections |
+| `write_receipts`                                                                                                                                                                          | Uploads can be named and [looked up](#write-receipts)              |
 
 ### Encrypted sync
 
@@ -389,6 +390,20 @@ when:
 - the collection has never been fully uploaded
 - the collection already has 64 pending changes
 - the pending changes would outgrow the full payload (minimum 1 MiB)
+
+### Write receipts
+
+With `write_receipts`, `PUT /v1/encrypted_sync/{collection}` and
+`POST /v1/encrypted_sync/{collection}/changes` accept an optional `write_id` of
+16 to 64 characters from `A-Z`, `a-z`, `0-9`, `-`, and `_`. A client that
+loses the response to such an upload can ask whether the server saved it:
+
+- `GET /v1/encrypted_sync/{collection}/writes/{write_id}` returns the
+  `revision` the upload created, or `404` if the server did not save it.
+- Use a new `write_id` for every upload. A reused one keeps the receipt of its
+  first saved upload, so it does not make uploads idempotent.
+- Receipts last at least 90 days. Each named upload removes the account's
+  receipts older than that, and deleting a collection deletes its receipts.
 
 ### Live sync
 

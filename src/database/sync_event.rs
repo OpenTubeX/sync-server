@@ -201,7 +201,8 @@ mod tests {
                 0,
                 "settings",
                 1000000,
-                Some(("activity", now))
+                Some(("activity", now)),
+                None
             )
             .await
             .unwrap(),
@@ -215,7 +216,8 @@ mod tests {
                 0,
                 "conflict",
                 1000000,
-                Some(("must not exist", now))
+                Some(("must not exist", now)),
+                None
             )
             .await
             .unwrap(),
@@ -353,6 +355,7 @@ mod tests {
                     "settings",
                     1000000,
                     Some(("rollback", now)),
+                    None,
                 )
                 .await?;
                 Err(diesel::result::Error::RollbackTransaction)
@@ -450,6 +453,7 @@ mod tests {
                 "new stats",
                 usize::MAX,
                 Some(("activity", now)),
+                None,
             )
             .await
             .unwrap(),

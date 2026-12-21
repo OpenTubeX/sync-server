@@ -8,7 +8,7 @@ use crate::database::sync_event;
 use crate::database::watch_history::MAX_PAGE_SIZE;
 use crate::dto::{
     EncryptedSyncChange, EncryptedSyncCollectionResponse, EncryptedSyncCollectionRevision,
-    EncryptedSyncManifest, PutEncryptedSync, SyncCapabilities,
+    EncryptedSyncManifest, EncryptedSyncWriteReceipt, PutEncryptedSync, SyncCapabilities,
 };
 use crate::handlers::session::now_ms;
 use crate::handlers::user::authenticate_session;
@@ -71,6 +71,7 @@ impl ScopedHandler for EncryptedSyncHandler {
             .service(put_encrypted_sync_collection)
             .service(delete_encrypted_sync_collection)
             .service(append_encrypted_sync_change)
+            .service(get_encrypted_sync_write)
     }
 }
 
@@ -94,6 +95,7 @@ pub(crate) fn sync_capabilities() -> SyncCapabilities {
         live_sync: 1,
         collection_changes: 1,
         separate_profiles: 2,
+        write_receipts: 1,
     }
 }
 
@@ -124,6 +126,24 @@ fn scoped_collection_base(collection: &str) -> Option<&str> {
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
     (valid_scope && SCOPED_COLLECTIONS.contains(&base)).then_some(base)
+}
+
+/// Clients name uploads with 16 to 64 characters from `A-Z`, `a-z`, `0-9`,
+/// `-`, and `_`.
+fn validate_write_id(write_id: Option<&str>) -> HandlerResult<()> {
+    match write_id {
+        Some(id)
+            if !(16..=64).contains(&id.len())
+                || !id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) =>
+        {
+            Err(HandlerError::ValidationErrorWithContext(
+                "invalid write_id".to_owned(),
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn collection_limit(collection: &str) -> HandlerResult<usize> {
@@ -333,6 +353,7 @@ async fn put_encrypted_sync_collection(
     {
         return Err(HandlerError::ValidationError);
     }
+    validate_write_id(form.write_id.as_deref())?;
     let now = now_ms()?;
     match encrypted_sync::save(
         &mut conn,
@@ -342,6 +363,7 @@ async fn put_encrypted_sync_collection(
         &form.payload,
         MAX_ENCRYPTED_SYNC_ACCOUNT_BYTES,
         form.activity.as_deref().map(|payload| (payload, now)),
+        form.write_id.as_deref().map(|write_id| (write_id, now)),
     )
     .await
     .map_err(HandlerError::database)?
@@ -427,6 +449,7 @@ async fn append_encrypted_sync_change(
         .checked_add(1)
         .filter(|_| form.revision >= 0)
         .ok_or(HandlerError::ValidationError)?;
+    validate_write_id(form.write_id.as_deref())?;
     let now = now_ms()?;
     let mut conn = get_db_conn!(pool);
     // Only clients that read changes append them. A client whose cache is
@@ -443,6 +466,7 @@ async fn append_encrypted_sync_change(
         MAX_ENCRYPTED_SYNC_ACCOUNT_BYTES,
         form.activity.as_deref().map(|payload| (payload, now)),
         now,
+        form.write_id.as_deref(),
     )
     .await
     .map_err(HandlerError::database)?
@@ -463,6 +487,26 @@ async fn append_encrypted_sync_change(
         revision: next_revision,
         ..Default::default()
     }))
+}
+
+/// The revision that a named upload created. An upload that is unknown here
+/// was not saved, unless it is older than the receipts the server keeps.
+#[utoipa::path(responses((status = OK, body = EncryptedSyncWriteReceipt), (status = NOT_FOUND)), security(("api_jwt_token" = [])))]
+#[get("/{collection}/writes/{write_id}")]
+async fn get_encrypted_sync_write(
+    account: Account,
+    pool: WebData,
+    path: web::Path<(String, String)>,
+) -> HandlerResult<impl Responder> {
+    let (collection, write_id) = path.into_inner();
+    collection_limit(&collection)?;
+    validate_write_id(Some(&write_id))?;
+    let mut conn = get_db_conn!(pool);
+    let revision = encrypted_sync::find_write(&mut conn, &account.id, &collection, &write_id)
+        .await
+        .map_err(HandlerError::database)?
+        .ok_or(HandlerError::EncryptedSyncWriteNotFound)?;
+    Ok(web::Json(EncryptedSyncWriteReceipt { revision }))
 }
 
 #[derive(serde::Deserialize, utoipa::IntoParams)]
@@ -805,6 +849,125 @@ mod migration_tests {
         assert_eq!(
             manifest["collections"],
             serde_json::json!([{ "collection": "history", "revision": 1 }])
+        );
+    }
+
+    #[actix_rt::test]
+    async fn named_uploads_leave_receipts_until_their_collection_is_deleted() {
+        let pool = Pool::builder()
+            .max_size(1)
+            .build(AsyncDieselConnectionManager::<DbConnection>::new(
+                ":memory:",
+            ))
+            .await
+            .unwrap();
+        let account = Account {
+            id: "owner".into(),
+            name_hash: "owner-hash".into(),
+            password_hash: None,
+            oidc_sub: None,
+            legacy_tokens_enabled: false,
+            session_generation: 0,
+        };
+        {
+            let mut conn = pool.get().await.unwrap();
+            conn.spawn_blocking(|conn| {
+                conn.run_pending_migrations(MIGRATIONS).unwrap();
+                conn.batch_execute(
+                    "INSERT INTO account (id, name_hash) VALUES ('owner', 'owner-hash');",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+        let app = test::init_service(
+            App::new().app_data(web::Data::new(pool.clone())).service(
+                web::scope("/sync")
+                    .service(super::put_encrypted_sync_collection)
+                    .service(super::delete_encrypted_sync_collection)
+                    .service(super::get_encrypted_sync_write),
+            ),
+        )
+        .await;
+        let put = |collection: &str, revision: i64, write_id: &str| {
+            let request = test::TestRequest::put()
+                .uri(&format!("/sync/{collection}"))
+                .set_json(serde_json::json!({
+                    "revision": revision, "payload": "ciphertext", "write_id": write_id,
+                }))
+                .to_request();
+            request.extensions_mut().insert(account.clone());
+            request
+        };
+        let receipt = |collection: &str, write_id: &str| {
+            let request = test::TestRequest::get()
+                .uri(&format!("/sync/{collection}/writes/{write_id}"))
+                .to_request();
+            request.extensions_mut().insert(account.clone());
+            request
+        };
+
+        let first = "first-upload-0001";
+        let lost = "conflicting-upload";
+        let profile = "profile-upload-01";
+        assert_eq!(
+            test::call_service(&app, put("history", 0, first))
+                .await
+                .status()
+                .as_u16(),
+            200
+        );
+        // A rejected upload leaves no receipt.
+        assert_eq!(
+            test::call_service(&app, put("history", 0, lost))
+                .await
+                .status()
+                .as_u16(),
+            409
+        );
+        assert_eq!(
+            test::call_service(&app, put("history.6162", 0, profile))
+                .await
+                .status()
+                .as_u16(),
+            200
+        );
+        assert_eq!(
+            test::call_service(&app, put("history", 1, "short"))
+                .await
+                .status()
+                .as_u16(),
+            400
+        );
+
+        let saved: serde_json::Value =
+            test::call_and_read_body_json(&app, receipt("history", first)).await;
+        assert_eq!(saved, serde_json::json!({ "revision": 1 }));
+        for (collection, write_id) in [("history", lost), ("settings", first)] {
+            assert_eq!(
+                test::call_service(&app, receipt(collection, write_id))
+                    .await
+                    .status()
+                    .as_u16(),
+                404
+            );
+        }
+
+        let request = test::TestRequest::delete()
+            .uri("/sync/history.6162")
+            .to_request();
+        request.extensions_mut().insert(account.clone());
+        assert_eq!(
+            test::call_service(&app, request).await.status().as_u16(),
+            204
+        );
+        assert_eq!(
+            test::call_service(&app, receipt("history.6162", profile))
+                .await
+                .status()
+                .as_u16(),
+            404
         );
     }
 
