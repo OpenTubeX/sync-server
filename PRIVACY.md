@@ -1,6 +1,6 @@
 # OpenTubeX Sync Server Privacy Policy
 
-Last updated: November 29, 2026
+Last updated: December 22, 2026
 
 This policy applies to the public OpenTubeX sync server at
 [sync.opentubex.org](https://sync.opentubex.org), also reachable as
@@ -153,7 +153,7 @@ record until the token would have expired, so an old token cannot sign in
 again. Changing your password gives the device you used a new token and signs
 out every other session, including sessions the server has not seen yet.
 
-The server creates a database backup every day. It keeps the five most recent
+The server creates a database backup every day. It keeps the three most recent
 backups itself. The backup provider keeps encrypted copies of the last nine,
 plus weekly snapshots of its storage for three weeks, so no copy there is older
 than 30 days. Safety copies made during migrations or restores are kept for up to 30 days.
