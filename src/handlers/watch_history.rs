@@ -1,5 +1,6 @@
 use actix_web::{HttpResponse, Responder, delete, get, middleware::from_fn, patch, put, web};
 use diesel_async::AsyncConnection;
+use itertools::izip;
 use serde::Deserialize;
 use utoipa_actix_web::scope;
 
@@ -21,8 +22,8 @@ use crate::{
         HandlerError, HandlerResult, ScopedHandler, check_already_over_quota, check_bulk_size,
         check_stored_rows, user::auth_middleware,
     },
-    models::{Account, Channel, WatchHistoryItem},
-    validation::{validate_videos_against_youtube, videos_requiring_validation},
+    models::{Account, WatchHistoryItem},
+    validation::validate_videos,
 };
 
 pub struct WatchHistoryHandler;
@@ -48,141 +49,49 @@ impl ScopedHandler for WatchHistoryHandler {
     }
 }
 
-/// An item ready to persist, and whether its video metadata may replace the
-/// stored copy (see [`validate_videos_against_youtube`]).
-struct PreparedItem {
-    item: ExtendedWatchHistoryItem,
-    verified: bool,
-}
-
-/// Stamp ownership onto a batch of items and validate their videos.
-///
-/// Validation is grouped by uploader, so a batch costs one YouTube round-trip
-/// per distinct channel rather than one per item, and no pooled connection is
-/// held while those round-trips happen.
-async fn prepare_watch_history_items(
-    pool: &WebData,
-    account_id: &str,
-    mut items: Vec<ExtendedWatchHistoryItem>,
-) -> HandlerResult<Vec<PreparedItem>> {
-    for item in &mut items {
-        item.metadata.account_id = account_id.to_string();
-        item.metadata.video_id = item.video.id.clone();
-    }
-
-    // group item indices by uploader, preserving the caller's ordering
-    let mut groups: Vec<(Channel, Vec<usize>)> = Vec::new();
-    for (index, item) in items.iter().enumerate() {
-        match groups
-            .iter_mut()
-            .find(|(channel, _)| *channel == item.video.uploader)
-        {
-            Some((_, indices)) => indices.push(index),
-            None => groups.push((item.video.uploader.clone(), vec![index])),
-        }
-    }
-
-    let mut grouped_videos: Vec<Vec<CreateVideo>> = groups
-        .iter()
-        .map(|(_, indices)| indices.iter().map(|i| items[*i].video.clone()).collect())
-        .collect();
-
-    let mut needs_validation = Vec::with_capacity(groups.len());
-    {
-        let mut conn = get_db_conn!(pool);
-        check_already_over_quota(
-            count_watch_history(&mut conn, account_id)
-                .await
-                .map_err(HandlerError::database)?,
-        )?;
-        for videos in &grouped_videos {
-            needs_validation.push(videos_requiring_validation(&mut conn, videos).await);
-        }
-    }
-
-    let mut verified = vec![true; items.len()];
-    for (((channel, indices), videos), needs_validation) in groups
-        .iter_mut()
-        .zip(grouped_videos.iter_mut())
-        .zip(&needs_validation)
-    {
-        let group_verified =
-            validate_videos_against_youtube(videos, needs_validation, channel).await?;
-        for (index, group_verified) in indices.iter().zip(group_verified) {
-            verified[*index] = group_verified;
-        }
-    }
-
-    // write the validated metadata back onto the items
-    for ((_, indices), videos) in groups.iter().zip(&grouped_videos) {
-        for (index, video) in indices.iter().zip(videos) {
-            items[*index].video = video.clone();
-        }
-    }
-
-    Ok(items
-        .into_iter()
-        .zip(verified)
-        .map(|(item, verified)| PreparedItem { item, verified })
-        .collect())
-}
-
-async fn persist_watch_history_item(
-    conn: &mut crate::DbConnection,
-    PreparedItem { item, verified }: &PreparedItem,
-) -> HandlerResult<()> {
-    create_or_update_channel(conn, &item.video.uploader)
-        .await
-        .map_err(HandlerError::database)?;
-    let video = (&item.video).into();
-    if *verified {
-        create_or_update_video(conn, &video).await
-    } else {
-        create_video_if_missing(conn, &video).await
-    }
-    .map_err(HandlerError::database)?;
-    add_or_update_video_to_watch_history(conn, &item.metadata)
-        .await
-        .map_err(HandlerError::database)?;
-
-    Ok(())
-}
-
-async fn persist_watch_history_items(
-    conn: &mut crate::DbConnection,
-    account_id: &str,
-    items: &[PreparedItem],
-) -> HandlerResult<()> {
-    conn.transaction::<_, HandlerError, _>(async |conn| {
-        lock_account_quota(conn, account_id)
-            .await
-            .map_err(HandlerError::database)?;
-        for item in items {
-            persist_watch_history_item(conn, item).await?;
-        }
-
-        // Authoritative check on the rows that now exist. History entries are
-        // upserts, so counting afterwards is the only way to charge for what
-        // was actually added; an error here rolls the batch back.
-        check_stored_rows(
-            count_watch_history(conn, account_id)
-                .await
-                .map_err(HandlerError::database)?,
-        )?;
-        Ok(())
-    })
-    .await
-}
-
+/// Stamp ownership onto a batch of items, validate their videos and store them.
 async fn store_watch_history_items(
     pool: &WebData,
     account_id: &str,
     items: Vec<ExtendedWatchHistoryItem>,
 ) -> HandlerResult<()> {
-    let items = prepare_watch_history_items(pool, account_id, items).await?;
+    let (entries, mut videos): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .map(|item| {
+            let entry = WatchHistoryItem {
+                account_id: account_id.to_string(),
+                video_id: item.video.id.clone(),
+                ..item.metadata
+            };
+            (entry, item.video)
+        })
+        .unzip();
 
     let mut conn = get_db_conn!(pool);
-    persist_watch_history_items(&mut conn, account_id, &items).await
+    check_already_over_quota(count_watch_history(&mut conn, account_id).await?)?;
+    let verified = validate_videos(conn, &mut videos).await?;
+
+    let mut conn = get_db_conn!(pool);
+    conn.transaction::<_, HandlerError, _>(async |conn| {
+        lock_account_quota(conn, account_id).await?;
+        for (entry, video, verified) in izip!(&entries, &videos, &verified) {
+            create_or_update_channel(conn, &video.uploader).await?;
+            let video = video.into();
+            if *verified {
+                create_or_update_video(conn, &video).await?;
+            } else {
+                create_video_if_missing(conn, &video).await?;
+            }
+            add_or_update_video_to_watch_history(conn, entry).await?;
+        }
+
+        // Authoritative check on the rows that now exist. History entries are
+        // upserts, so counting afterwards is the only way to charge for what
+        // was actually added; an error here rolls the batch back.
+        check_stored_rows(count_watch_history(conn, account_id).await?)?;
+        Ok(())
+    })
+    .await
 }
 
 #[utoipa::path(responses((status = OK)), security(("api_jwt_token" = [])))]

@@ -5,7 +5,10 @@ use actix_web::{
     http::{Method, StatusCode},
     test, web,
 };
-use diesel_async::pooled_connection::{AsyncDieselConnectionManager, bb8::Pool};
+use diesel_async::{
+    SimpleAsyncConnection,
+    pooled_connection::{AsyncDieselConnectionManager, bb8::Pool},
+};
 use diesel_migrations::MigrationHarness;
 use serde_json::{Value, json};
 use utoipa_actix_web::AppExt;
@@ -970,4 +973,114 @@ async fn bulk_subscriptions_store_canonical_names_for_duplicates() {
         .to_request();
     let subscriptions: Value = test::call_and_read_body_json(&app, request).await;
     assert_eq!(subscriptions[0]["name"], CANONICAL_FEED_CHANNEL_NAME);
+}
+
+/// Regression test: videos that equal their stored copy still loaded the feeds
+/// of their channels, so saving them again was slow and failed with YouTube.
+#[actix_web::test]
+async fn unchanged_videos_are_saved_without_their_feed() {
+    let pool = pool().await;
+    let token = seed_account(&pool).await;
+    pool.get()
+        .await
+        .unwrap()
+        .batch_execute(
+            "INSERT INTO channel (id, name, verified) VALUES ('UC_no_feed', 'Stored', FALSE);
+             INSERT INTO video (id, title, upload_date, thumbnail_url, duration, uploader_id)
+               VALUES ('video', 'Video', 0, 'https://i.ytimg.com/vi/video/default.jpg', 60, 'UC_no_feed');
+             INSERT INTO playlist (id, account_id, title, description)
+               VALUES ('playlist', 'account', 'Playlist', '');",
+        )
+        .await
+        .unwrap();
+    let app = test::init_service(test_app_parts(pool)).await;
+
+    for (title, channel_name, saved) in [
+        ("Video", "Stored", true),
+        ("Changed", "Stored", false),
+        ("Video", "Changed", false),
+    ] {
+        let video = json!({
+            "id": "video",
+            "title": title,
+            "upload_date": 0,
+            "thumbnail_url": "https://i.ytimg.com/vi/video/default.jpg",
+            "duration": 60,
+            "uploader": { "id": "UC_no_feed", "name": channel_name, "verified": false }
+        });
+        let history = json!([{
+            "video": video,
+            "metadata": { "added_date": 1, "watched_state": "completed" }
+        }]);
+        for request in [
+            test::TestRequest::put()
+                .uri("/v1/watch_history/bulk")
+                .set_json(history),
+            test::TestRequest::post()
+                .uri("/v1/playlists/playlist/videos")
+                .set_json(json!([video])),
+        ] {
+            let request = request
+                .insert_header(("Authorization", token.clone()))
+                .to_request();
+            let uri = request.uri().clone();
+            assert_eq!(
+                test::call_service(&app, request)
+                    .await
+                    .status()
+                    .is_success(),
+                saved,
+                "{uri}: {title} by {channel_name}"
+            );
+        }
+    }
+}
+
+/// Regression test: a failed account lookup looked like wrong credentials, a
+/// failed count became a number, and other failed queries sent their SQL error
+/// to the client.
+#[actix_web::test]
+async fn failed_queries_answer_without_details() {
+    for (broken_table, request) in [
+        (
+            "account",
+            test::TestRequest::post()
+                .uri("/v1/account/login")
+                .set_json(json!({ "name": "test", "password": "test-password" })),
+        ),
+        (
+            "subscription_group",
+            test::TestRequest::post()
+                .uri("/v1/subscriptions/groups/")
+                .set_json(json!({ "id": "", "title": "Group" })),
+        ),
+        ("channel", test::TestRequest::get().uri("/v1/playlists/")),
+    ] {
+        let pool = pool().await;
+        let token = seed_account(&pool).await;
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(&format!(
+                "INSERT INTO playlist (id, account_id, title, description, thumbnail_url)
+                   VALUES ('playlist', 'account', 'Playlist', '', 'https://example.test/thumbnail');
+                 ALTER TABLE {broken_table} RENAME TO missing;"
+            ))
+            .await
+            .unwrap();
+        let app = test::init_service(test_app_parts(pool)).await;
+        let request = request.insert_header(("Authorization", token)).to_request();
+        let response = test::call_service(&app, request).await;
+
+        assert_eq!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{broken_table}"
+        );
+        assert_eq!(
+            test::read_body(response).await,
+            "internal database error",
+            "{broken_table}"
+        );
+    }
 }

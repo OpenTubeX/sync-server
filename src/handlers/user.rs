@@ -158,8 +158,10 @@ fn new_account_session(
 pub(crate) fn session_token(account: &Account, session: &AccountSession) -> HandlerResult<String> {
     let expires_at = u64::try_from(session.expires_at / 1000)
         .map_err(|_| HandlerError::InternalDatabaseError)?;
-    generate_jwt(account, &session.id, expires_at, CONFIG.secret.as_bytes())
-        .map_err(|error| HandlerError::InternalDatabaseErrorWithContext(error.to_string()))
+    generate_jwt(account, &session.id, expires_at, CONFIG.secret.as_bytes()).map_err(|error| {
+        log::error!("could not sign a session token: {error}");
+        HandlerError::InternalDatabaseError
+    })
 }
 
 fn legacy_session(account: &Account, token: &str, claims: &JwtClaims, now: i64) -> AccountSession {
@@ -376,11 +378,7 @@ async fn login_account(
     let mut conn = get_db_conn!(pool);
 
     let name = hash_accountname(&form.name, CONFIG.username_secret().as_bytes());
-    let Some(account) = find_account_by_name_hash(&mut conn, &name)
-        .await
-        .ok()
-        .flatten()
-    else {
+    let Some(account) = find_account_by_name_hash(&mut conn, &name).await? else {
         return Err(HandlerError::InvalidCredentials);
     };
 
@@ -710,12 +708,12 @@ async fn authorize_request(req: &ServiceRequest) -> Result<(), actix_web::Error>
     let authenticated = authenticate_session(req.request(), &pool).await?;
     let account = authenticated.account;
     let session = authenticated.session;
-    let mut conn = get_db_conn!(pool);
 
     // Scopes opt out explicitly. Matching on the request path instead would let
     // a route parameter such as `/playlists/encrypted_sync/videos` slip past.
     let exempt = req.app_data::<web::Data<PlaintextSyncExempt>>().is_some();
     if !exempt {
+        let mut conn = get_db_conn!(pool);
         let encrypted_sync_enabled = encrypted_sync::exists(&mut conn, &account.id)
             .await
             .map_err(HandlerError::database)?;
@@ -728,9 +726,6 @@ async fn authorize_request(req: &ServiceRequest) -> Result<(), actix_web::Error>
             }
         }
     }
-
-    // Do not hold a pooled connection while the endpoint acquires its own.
-    drop(conn);
 
     // append account to request extensions so that it can be accessed with
     // `req.extensions().get::<User>()` by handlers
@@ -1417,9 +1412,9 @@ async fn authenticate_oidc_account_callback(
     pool: WebData,
     query: web::Query<OidcCallbackData>,
 ) -> HandlerResult<impl Responder> {
-    let mut conn = get_db_conn!(pool);
-
+    // Do not hold a pooled connection while waiting for the provider.
     let (oidc_sub, context) = finish_oidc_flow(&query).await?;
+    let mut conn = get_db_conn!(pool);
     let OidcCallbackContext::Authenticate {
         redirect_url,
         device_id,
@@ -1430,11 +1425,8 @@ async fn authenticate_oidc_account_callback(
     };
 
     let name_hash = oidc_username_hash(&oidc_sub);
-    let account = if let Some(existing_account) = find_account_by_name_hash(&mut conn, &name_hash)
-        .await
-        .ok()
-        .flatten()
-    {
+    let existing_account = find_account_by_name_hash(&mut conn, &name_hash).await?;
+    let account = if let Some(existing_account) = existing_account {
         existing_account
     } else {
         // signing in for the first time registers an account
@@ -1526,9 +1518,9 @@ async fn delete_oidc_account_callback(
     pool: WebData,
     query: web::Query<OidcCallbackData>,
 ) -> HandlerResult<impl Responder> {
-    let mut conn = get_db_conn!(pool);
-
+    // Do not hold a pooled connection while waiting for the provider.
     let (oidc_sub, context) = finish_oidc_flow(&query).await?;
+    let mut conn = get_db_conn!(pool);
     let OidcCallbackContext::Delete {
         redirect_url,
         account_id,

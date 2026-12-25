@@ -1,17 +1,20 @@
 //! Validates user-provided data to be valid (to some extent, as it only has limited info due to using YouTube's RSS feeds)
 
 use std::cmp::max;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use diesel_async::pooled_connection::bb8::PooledConnection;
+use futures_util::{StreamExt, TryStreamExt};
 use itertools::Itertools;
 
 use crate::{
-    CONFIG, DbConnection,
+    CONFIG, DbConnection, WebData,
     database::{
         channel::get_channel_by_id, public_playlist::get_public_playlist_by_id,
         video::get_video_by_id,
     },
     dto::{CreateVideo, ExtendedPlaylist, ExtendedPublicPlaylist},
+    get_db_conn,
     handlers::{HandlerError, HandlerResult},
     models::{Channel, Video},
 };
@@ -25,6 +28,9 @@ const ALLOWED_THUMBNAIL_DOMAINS: [&str; 5] = [
     "ggpht.com",
     "googleusercontent.com",
 ];
+
+/// How many feeds one request loads from YouTube at the same time.
+const CONCURRENT_FEEDS: usize = 8;
 
 fn verify_image_url(image_url: &str) -> bool {
     if image_url.is_empty() {
@@ -84,57 +90,55 @@ fn approx_cmp_title(a: &str, b: &str) -> bool {
     matching_words >= 1 && matching_words > max_word_count / 3
 }
 
-async fn is_channel_validation_required(conn: &mut DbConnection, channel: &Channel) -> bool {
+async fn is_channel_validation_required(
+    conn: &mut DbConnection,
+    channel: &Channel,
+) -> HandlerResult<bool> {
     if !CONFIG.validate_submitted_metadata {
-        return false;
+        return Ok(false);
     }
 
     // verification is only required if the channel doesn't exist yet or has changed since then
-    if let Some(existing_channel) = get_channel_by_id(conn, &channel.id).await.ok().flatten()
-        && *channel == existing_channel
-    {
-        return false;
-    }
-
-    true
+    Ok(get_channel_by_id(conn, &channel.id).await?.as_ref() != Some(channel))
 }
 
-/// Decide which of `channels` still need to be checked against YouTube.
+/// Check the channels that differ from their stored copy against YouTube, and
+/// give them their canonical name.
 ///
-/// This is the only phase that needs a database connection. Callers should run
-/// it, release their connection, and only then call
-/// [`validate_channel_against_youtube`], so that a batch of slow network
-/// round-trips never occupies a pooled connection.
-///
-/// Callers persisting a batch should pass it through [`dedup_channels`] first.
-pub async fn channels_requiring_validation(
-    conn: &mut DbConnection,
-    channels: &[Channel],
-) -> Vec<usize> {
-    let mut required = Vec::new();
-
-    for (index, channel) in channels.iter().enumerate() {
-        if is_channel_validation_required(conn, channel).await {
-            required.push(index);
+/// Takes the pooled connection to return it before the network round-trips, so
+/// that a batch of slow ones never occupies it.
+pub async fn validate_channels(
+    mut conn: PooledConnection<'_, DbConnection>,
+    channels: &mut [Channel],
+) -> HandlerResult<()> {
+    let mut changed = Vec::new();
+    for channel in channels {
+        if is_channel_validation_required(&mut conn, channel).await? {
+            changed.push(channel);
         }
     }
+    drop(conn);
 
-    required
+    let feeds = fetch_channel_feeds(changed.iter().map(|channel| channel.id.clone())).await?;
+    for channel in changed {
+        *channel = validate_channel_information(channel.clone(), &feeds[&channel.id])
+            .map_err(|_| HandlerError::ValidationError)?;
+    }
+    Ok(())
 }
 
-/// Drop later copies of fully equal channels, keeping the first occurrence.
-///
-/// Validation rewrites each entry in place, so a duplicate that is only skipped
-/// would still be persisted with its submitted name and overwrite the canonical
-/// one. Channels are shared between accounts, so the batch must contain each
-/// value once.
-///
-/// Deduplicating by id alone would be a validation bypass instead: two entries
-/// can share an id but carry different names or avatars, so entries that differ
-/// in any field are kept and validated separately.
-pub fn dedup_channels(channels: &mut Vec<Channel>) {
-    let mut seen = HashSet::new();
-    channels.retain(|channel| seen.insert(channel.clone()));
+/// Load the feeds of all given channels, by channel ID.
+async fn fetch_channel_feeds(
+    channel_ids: impl Iterator<Item = String>,
+) -> HandlerResult<HashMap<String, RssChannel>> {
+    futures_util::stream::iter(channel_ids.unique())
+        .map(async |id| match fetch_channel_feed(&id).await {
+            Ok(feed) => Ok((id, feed)),
+            Err(_) => Err(HandlerError::YouTubeConnectError),
+        })
+        .buffer_unordered(CONCURRENT_FEEDS)
+        .try_collect()
+        .await
 }
 
 #[cfg(not(test))]
@@ -151,25 +155,6 @@ async fn fetch_channel_feed(channel_id: &str) -> Result<RssChannel, ytrss::YouTu
         return Err(ytrss::YouTubeError::ConnectionError);
     }
     RssChannel::from_xml(&test::feed("channel", id, name))
-}
-
-/// Validate a channel against its YouTube RSS feed.
-///
-/// Deliberately takes no database connection so that callers cannot hold one
-/// across the network round-trip.
-pub async fn validate_channel_against_youtube(channel: &mut Channel) -> HandlerResult<()> {
-    let rss_channel = fetch_channel_feed(&channel.id)
-        .await
-        .map_err(|_| HandlerError::YouTubeConnectError)?;
-
-    // Assign the result back: `validate_channel_information` replaces the name
-    // with the canonical one from the feed, and dropping it here would persist
-    // the client-supplied name instead. `validate_videos_against_youtube` does
-    // the same, so both paths normalize identically.
-    (*channel) = validate_channel_information(channel.clone(), &rss_channel)
-        .map_err(|_| HandlerError::ValidationError)?;
-
-    Ok(())
 }
 
 /// Validate if the provided channel information is valid.
@@ -192,111 +177,79 @@ fn validate_channel_information(
     Ok(channel)
 }
 
-/// Mark which videos still differ from the copy already stored, and therefore
-/// need to be checked against YouTube.
+/// Check the videos that differ from their stored copy against the feeds of
+/// their channels, and give every video the canonical name of its channel.
 ///
-/// This is the only phase that needs a database connection. Run it, release the
-/// connection, then call [`validate_videos_against_youtube`].
-pub async fn videos_requiring_validation(
-    conn: &mut DbConnection,
-    video_datas: &[CreateVideo],
-) -> Vec<bool> {
-    if !CONFIG.validate_submitted_metadata {
-        return vec![false; video_datas.len()];
-    }
-
-    let mut required = Vec::with_capacity(video_datas.len());
-    for video_data in video_datas {
-        // verification is only required if the video doesn't exist yet or has changed since then
-        let existing_video = get_video_by_id(conn, &video_data.id).await.ok().flatten();
-        required.push(
-            !existing_video
-                .is_some_and(|existing| std::convert::Into::<Video>::into(video_data) == existing),
-        );
-    }
-
-    required
-}
-
-/// Validate a batch of videos, all from `channel`, against the channel's RSS feed.
-///
-/// `needs_validation` comes from [`videos_requiring_validation`] and must have
-/// the same length as `video_datas`. Deliberately takes no database connection
-/// so that callers cannot hold one across the network round-trip.
+/// Takes the pooled connection to return it before the network round-trips, so
+/// that a batch of slow ones never occupies it.
 ///
 /// Returns, per video, whether its metadata may replace a stored copy. That is
 /// only true for videos the feed confirmed. Other metadata is client-supplied,
 /// and videos are shared between accounts, so callers must only insert those
 /// when no copy exists yet.
-///
-/// Requirement: all videos must be from the same channel!
-pub async fn validate_videos_against_youtube(
-    video_datas: &mut [CreateVideo],
-    needs_validation: &[bool],
-    channel: &mut Channel,
+pub async fn validate_videos(
+    mut conn: PooledConnection<'_, DbConnection>,
+    videos: &mut [CreateVideo],
 ) -> HandlerResult<Vec<bool>> {
     if !CONFIG.validate_submitted_metadata {
-        return Ok(vec![true; video_datas.len()]);
+        return Ok(vec![true; videos.len()]);
     }
 
-    // `zip` below truncates to the shorter slice, which would silently skip
-    // validation for the tail. This gates metadata validation, so enforce the
-    // contract rather than documenting it.
-    if needs_validation.len() != video_datas.len() {
-        return Err(HandlerError::ValidationErrorWithContext(
-            "validation plan does not match the batch".to_owned(),
-        ));
+    let mut changed = Vec::with_capacity(videos.len());
+    let mut unverified_channels = HashSet::new();
+    for video in videos.iter() {
+        let stored = get_video_by_id(&mut conn, &video.id).await?;
+        let video_changed = stored.is_none_or(|stored| Video::from(video) != stored);
+        if video_changed {
+            unverified_channels.insert(video.uploader.id.clone());
+        }
+        changed.push(video_changed);
     }
-
-    for video in video_datas.iter() {
-        if video.uploader != *channel {
-            return Err(HandlerError::ValidationErrorWithContext(
-                "can only process videos from the same channel".to_string(),
-            ));
+    for channel in videos.iter().map(|video| &video.uploader).unique() {
+        if !unverified_channels.contains(&channel.id)
+            && is_channel_validation_required(&mut conn, channel).await?
+        {
+            unverified_channels.insert(channel.id.clone());
         }
     }
+    drop(conn);
 
-    let channel_rss = fetch_channel_feed(&channel.id)
-        .await
-        .map_err(|_| HandlerError::YouTubeConnectError)?;
-    validate_videos_against_feed(video_datas, needs_validation, channel, &channel_rss)
+    let feeds = fetch_channel_feeds(unverified_channels.into_iter()).await?;
+    videos
+        .iter_mut()
+        .zip(changed)
+        .map(|(video, changed)| match feeds.get(&video.uploader.id) {
+            Some(feed) => validate_video_against_feed(video, changed, feed),
+            // The video and its channel both equal their stored copies.
+            None => Ok(false),
+        })
+        .collect()
 }
 
-/// The part of [`validate_videos_against_youtube`] that runs once the feed is loaded.
-fn validate_videos_against_feed(
-    video_datas: &mut [CreateVideo],
-    needs_validation: &[bool],
-    channel: &mut Channel,
+/// Returns whether the feed confirmed the video, see [`validate_videos`].
+fn validate_video_against_feed(
+    video: &mut CreateVideo,
+    changed: bool,
     channel_rss: &RssChannel,
-) -> HandlerResult<Vec<bool>> {
-    (*channel) = validate_channel_information(channel.clone(), channel_rss)
+) -> HandlerResult<bool> {
+    // Callers persist each video's own uploader, so it must carry the
+    // canonical channel rather than the submitted one.
+    video.uploader = validate_channel_information(video.uploader.clone(), channel_rss)
         .map_err(|_| HandlerError::ValidationError)?;
 
-    let mut verified = Vec::with_capacity(video_datas.len());
-    for (video_data, needs_validation) in video_datas.iter_mut().zip(needs_validation) {
-        // Callers persist each video's own uploader, so it must carry the
-        // canonical channel rather than the submitted one.
-        video_data.uploader = channel.clone();
-
-        // Matching the stored copy when it was read doesn't make it verified:
-        // another entry or request may have corrected that copy since.
-        if !needs_validation {
-            verified.push(false);
-            continue;
-        }
-
-        match validate_video_information(video_data.clone(), channel_rss)
-            .map_err(|_| HandlerError::ValidationError)?
-        {
-            Some(validated) => {
-                (*video_data) = validated;
-                verified.push(true);
-            }
-            None => verified.push(false),
-        }
+    // Matching the stored copy when it was read doesn't make it verified:
+    // another entry or request may have corrected that copy since.
+    if !changed {
+        return Ok(false);
     }
 
-    Ok(verified)
+    let validated = validate_video_information(video.clone(), channel_rss)
+        .map_err(|_| HandlerError::ValidationError)?;
+    let confirmed = validated.is_some();
+    if let Some(validated) = validated {
+        *video = validated;
+    }
+    Ok(confirmed)
 }
 
 /// Returns the video with its metadata taken from the RSS feed, or [None] if
@@ -328,7 +281,7 @@ fn validate_video_information(
 }
 
 pub async fn validate_public_playlist_information_if_changed(
-    conn: &mut DbConnection,
+    pool: &WebData,
     playlist: ExtendedPublicPlaylist,
 ) -> HandlerResult<ExtendedPublicPlaylist> {
     if !CONFIG.validate_submitted_metadata {
@@ -341,17 +294,16 @@ pub async fn validate_public_playlist_information_if_changed(
 
     validate_playlist_owner(&playlist.uploader, &rss_playlist)?;
 
+    let mut conn = get_db_conn!(pool);
     let mut uploader = playlist.uploader.clone();
-    if is_channel_validation_required(conn, &uploader).await {
+    if is_channel_validation_required(&mut conn, &uploader).await? {
         uploader = validate_channel_information(uploader, &rss_playlist.to_channel())
             .map_err(|_| HandlerError::ValidationError)?;
     }
 
     // verification is only required if the channel doesn't exist yet or has changed since then
-    if let Some(existing_playlist) = get_public_playlist_by_id(conn, &playlist.playlist.id)
-        .await
-        .ok()
-        .flatten()
+    if let Some(existing_playlist) =
+        get_public_playlist_by_id(&mut conn, &playlist.playlist.id).await?
         && playlist.playlist == ExtendedPlaylist::from_public_playlist(&existing_playlist)
     {
         return Ok(ExtendedPublicPlaylist {
@@ -408,7 +360,7 @@ pub(crate) mod test {
         models::Channel,
         validation::{
             validate_channel_information, validate_playlist_information, validate_playlist_owner,
-            validate_video_information, validate_videos_against_feed, verify_image_url,
+            validate_video_against_feed, validate_video_information, verify_image_url,
         },
     };
 
@@ -493,25 +445,20 @@ pub(crate) mod test {
     /// persisted each video's uploader with the submitted name.
     #[test]
     fn validated_videos_carry_the_canonical_uploader() {
-        let mut uploader = channel("UC_channel", "canonical");
-        let mut videos = [
-            video("in_feed", uploader.clone()),
-            video("elsewhere", uploader.clone()),
-            video("stored", uploader.clone()),
-        ];
+        let feed = channel_feed();
+        for (id, changed, confirmed) in [
+            ("in_feed", true, true),
+            ("elsewhere", true, false),
+            ("stored", false, false),
+        ] {
+            let mut video = video(id, channel("UC_channel", "canonical"));
 
-        let verified = validate_videos_against_feed(
-            &mut videos,
-            &[true, true, false],
-            &mut uploader,
-            &channel_feed(),
-        )
-        .unwrap();
-
-        assert_eq!(uploader.name, "Canonical Name");
-        assert_eq!(verified, [true, false, false]);
-        for video in &videos {
-            assert_eq!(video.uploader, uploader);
+            assert_eq!(
+                validate_video_against_feed(&mut video, changed, &feed).unwrap(),
+                confirmed,
+                "{id}"
+            );
+            assert_eq!(video.uploader.name, "Canonical Name", "{id}");
         }
     }
 
@@ -532,37 +479,6 @@ pub(crate) mod test {
             avatar: Some("https://i1.ytimg.com/vi/x/hqdefault.jpg".to_owned()),
             verified: false,
         }
-    }
-
-    /// Regression test: deduplicating by id alone let a second entry sharing an
-    /// id but carrying forged fields reach the database unvalidated.
-    #[test]
-    fn dedup_keeps_channels_that_share_an_id_but_differ() {
-        let mut channels = vec![
-            channel("UC_same", "Real Name"),
-            channel("UC_same", "Forged Name"),
-        ];
-        let expected = channels.clone();
-
-        crate::validation::dedup_channels(&mut channels);
-        assert_eq!(channels, expected);
-    }
-
-    /// Regression test: only the first of two equal entries was normalized, and
-    /// the second one then overwrote the canonical name with the submitted one.
-    #[test]
-    fn dedup_collapses_fully_equal_channels() {
-        let mut channels = vec![
-            channel("UC_a", "Name"),
-            channel("UC_a", "Name"),
-            channel("UC_b", "Other"),
-        ];
-
-        crate::validation::dedup_channels(&mut channels);
-        assert_eq!(
-            channels,
-            vec![channel("UC_a", "Name"), channel("UC_b", "Other")]
-        );
     }
 
     #[test]
