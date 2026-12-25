@@ -30,9 +30,10 @@ const MAX_TRACKED_CLIENTS: usize = 100_000;
 ///
 /// A single IPv6 allocation is routinely a /64 or larger, so keying on the full
 /// address would let one host rotate through addresses for unlimited login
-/// attempts. IPv4 is keyed on the full address.
+/// attempts. IPv4 is keyed on the full address, also when a proxy that listens
+/// on a dual-stack socket reports it as IPv6 (`::ffff:203.0.113.7`).
 fn client_bucket(client: IpAddr) -> [u8; 8] {
-    match client {
+    match client.to_canonical() {
         IpAddr::V4(address) => {
             let mut bucket = [0u8; 8];
             bucket[..4].copy_from_slice(&address.octets());
@@ -195,6 +196,18 @@ mod tests {
         assert!(!limiter.check(second));
         // a different /64 is a different bucket
         assert!(limiter.check(other_prefix));
+    }
+
+    /// Regression test: IPv4 clients behind a dual-stack proxy shared one
+    /// bucket, so a single one could keep everyone else from signing in.
+    #[test]
+    fn ipv4_mapped_addresses_have_their_own_buckets() {
+        let limiter = RateLimiter::new(1, WINDOW);
+        let mapped = |octet| IpAddr::V6(Ipv4Addr::new(203, 0, 113, octet).to_ipv6_mapped());
+
+        assert!(limiter.check(mapped(1)));
+        assert!(limiter.check(mapped(2)));
+        assert!(!limiter.check(mapped(1)));
     }
 
     #[test]
