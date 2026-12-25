@@ -1,41 +1,23 @@
-use diesel::connection::SimpleConnection;
-use diesel_async::AsyncConnection;
-use diesel_migrations::MigrationHarness;
-
 use super::{playlist, subscription_groups};
 use crate::models::SubscriptionGroup;
-use crate::{DbConnection, MIGRATIONS};
+use crate::test_support::connection;
 
-async fn connection() -> DbConnection {
-    let mut conn = DbConnection::establish(":memory:").await.unwrap();
-    conn.spawn_blocking(|conn| {
-        conn.run_pending_migrations(MIGRATIONS).unwrap();
-        conn.batch_execute(
-            "PRAGMA foreign_keys = ON;
-             INSERT INTO account (id, name_hash, password_hash)
-               VALUES ('owner', 'owner-hash', 'password'), ('other', 'other-hash', 'password');
-             INSERT INTO channel (id, name, verified) VALUES ('channel', 'Channel', FALSE);
-             INSERT INTO video (id, title, upload_date, thumbnail_url, duration, uploader_id)
-               VALUES ('video', 'Video', 0, 'https://i.ytimg.com/vi/video/default.jpg', 60, 'channel');
-             INSERT INTO playlist (id, account_id, title, description)
-               VALUES ('favorites', 'owner', 'Favorites', ''), ('favorites', 'other', 'Favorites', '');
-             INSERT INTO playlist_video_member (account_id, playlist_id, video_id)
-               VALUES ('owner', 'favorites', 'video'), ('other', 'favorites', 'video');
-             INSERT INTO subscription_group (id, account_id, title)
-               VALUES ('group', 'owner', 'Original');
-             INSERT INTO subscription_group_member (subscription_group_id, channel_id)
-               VALUES ('group', 'channel');",
-        )?;
-        Ok(())
-    })
-    .await
-    .unwrap();
-    conn
-}
+const LIBRARY: &str = "
+    INSERT INTO channel (id, name, verified) VALUES ('channel', 'Channel', FALSE);
+    INSERT INTO video (id, title, upload_date, thumbnail_url, duration, uploader_id)
+      VALUES ('video', 'Video', 0, 'https://i.ytimg.com/vi/video/default.jpg', 60, 'channel');
+    INSERT INTO playlist (id, account_id, title, description)
+      VALUES ('favorites', 'owner', 'Favorites', ''), ('favorites', 'other', 'Favorites', '');
+    INSERT INTO playlist_video_member (account_id, playlist_id, video_id)
+      VALUES ('owner', 'favorites', 'video'), ('other', 'favorites', 'video');
+    INSERT INTO subscription_group (id, account_id, title)
+      VALUES ('group', 'owner', 'Original');
+    INSERT INTO subscription_group_member (subscription_group_id, channel_id)
+      VALUES ('group', 'channel');";
 
 #[actix_rt::test]
 async fn deleting_a_playlist_preserves_other_accounts_with_the_same_id() {
-    let mut conn = connection().await;
+    let mut conn = connection(LIBRARY).await;
     playlist::delete_playlist_by_id(&mut conn, "favorites", "owner")
         .await
         .unwrap();
@@ -61,7 +43,7 @@ async fn deleting_a_playlist_preserves_other_accounts_with_the_same_id() {
 
 #[actix_rt::test]
 async fn updating_a_group_requires_ownership_and_preserves_members() {
-    let mut conn = connection().await;
+    let mut conn = connection(LIBRARY).await;
     let result = subscription_groups::update_existing_subscription_group(
         &mut conn,
         SubscriptionGroup {
@@ -99,7 +81,7 @@ async fn updating_a_group_requires_ownership_and_preserves_members() {
 
 #[actix_rt::test]
 async fn deleting_a_group_only_removes_its_owners_members() {
-    let mut conn = connection().await;
+    let mut conn = connection(LIBRARY).await;
     subscription_groups::delete_subscription_group_by_id(&mut conn, "group", "other")
         .await
         .unwrap();

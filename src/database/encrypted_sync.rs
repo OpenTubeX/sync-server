@@ -3,6 +3,8 @@ use diesel_async::{AsyncConnection, RunQueryDsl};
 
 use crate::DbConnection;
 use crate::database::DbError;
+use crate::database::quota::lock_account;
+use crate::dto::{EncryptedSyncChange, EncryptedSyncCollectionRevision};
 use crate::models::EncryptedSync;
 use crate::schema::encrypted_sync::dsl::{
     account_id, base_revision, collection, encrypted_sync, payload as encrypted_payload,
@@ -47,14 +49,6 @@ macro_rules! latest_revision {
          WHERE change.account_id = encrypted_sync.account_id AND change.collection = encrypted_sync.collection \
          AND change.revision > encrypted_sync.revision), encrypted_sync.revision)"
     };
-}
-
-#[derive(QueryableByName)]
-struct CollectionRevision {
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    name: String,
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
-    revision: i64,
 }
 
 #[derive(QueryableByName)]
@@ -105,7 +99,7 @@ pub struct CollectionRead {
     /// Omitted when the caller's revision is covered by `changes`.
     pub payload: Option<String>,
     /// Changes after the returned payload or the caller's revision, in order.
-    pub changes: Vec<(i64, String)>,
+    pub changes: Vec<EncryptedSyncChange>,
 }
 
 #[derive(QueryableByName)]
@@ -134,7 +128,6 @@ struct StoredBytes {
     bytes: i64,
 }
 
-#[cfg(feature = "sqlite")]
 async fn get_stored_collection(
     conn: &mut DbConnection,
     owner_id: &str,
@@ -149,30 +142,6 @@ async fn get_stored_collection(
            WHERE change.account_id = encrypted_sync.account_id AND change.collection = encrypted_sync.collection) AS BIGINT) AS change_bytes, \
          CAST((SELECT COUNT(*) FROM encrypted_sync_change change \
            WHERE change.account_id = encrypted_sync.account_id AND change.collection = encrypted_sync.collection) AS BIGINT) AS changes \
-         FROM encrypted_sync WHERE account_id = ? AND collection = ?",
-    ))
-    .bind::<diesel::sql_types::Text, _>(owner_id)
-    .bind::<diesel::sql_types::Text, _>(collection_name)
-    .get_result(conn)
-    .await
-    .optional()
-}
-
-#[cfg(feature = "postgres")]
-async fn get_stored_collection(
-    conn: &mut DbConnection,
-    owner_id: &str,
-    collection_name: &str,
-) -> Result<Option<StoredCollection>, DbError> {
-    diesel::sql_query(concat!(
-        "SELECT ",
-        latest_revision!(),
-        " AS revision, \
-         OCTET_LENGTH(payload)::BIGINT AS bytes, \
-         (SELECT COALESCE(SUM(OCTET_LENGTH(change.payload)), 0) FROM encrypted_sync_change change \
-           WHERE change.account_id = encrypted_sync.account_id AND change.collection = encrypted_sync.collection)::BIGINT AS change_bytes, \
-         (SELECT COUNT(*) FROM encrypted_sync_change change \
-           WHERE change.account_id = encrypted_sync.account_id AND change.collection = encrypted_sync.collection)::BIGINT AS changes \
          FROM encrypted_sync WHERE account_id = $1 AND collection = $2",
     ))
     .bind::<diesel::sql_types::Text, _>(owner_id)
@@ -182,13 +151,11 @@ async fn get_stored_collection(
     .optional()
 }
 
-#[cfg(feature = "sqlite")]
 async fn get_stored_bytes(conn: &mut DbConnection, owner_id: &str) -> Result<i64, DbError> {
     diesel::sql_query(
-        "SELECT CAST(COALESCE((SELECT SUM(OCTET_LENGTH(payload)) FROM encrypted_sync WHERE account_id = ?), 0) \
-         + COALESCE((SELECT SUM(OCTET_LENGTH(payload)) FROM encrypted_sync_change WHERE account_id = ?), 0) AS BIGINT) AS bytes",
+        "SELECT CAST(COALESCE((SELECT SUM(OCTET_LENGTH(payload)) FROM encrypted_sync WHERE account_id = $1), 0) \
+         + COALESCE((SELECT SUM(OCTET_LENGTH(payload)) FROM encrypted_sync_change WHERE account_id = $1), 0) AS BIGINT) AS bytes",
     )
-    .bind::<diesel::sql_types::Text, _>(owner_id)
     .bind::<diesel::sql_types::Text, _>(owner_id)
     .get_result::<StoredBytes>(conn)
     .await
@@ -199,31 +166,9 @@ fn exceeds_storage_quota(
     stored_bytes: i64,
     previous_bytes: i64,
     new_bytes: usize,
-    max_bytes: usize,
+    max_bytes: i64,
 ) -> bool {
-    let Ok(stored_bytes) = usize::try_from(stored_bytes) else {
-        return true;
-    };
-    let Ok(previous_bytes) = usize::try_from(previous_bytes) else {
-        return true;
-    };
-
-    stored_bytes
-        .saturating_sub(previous_bytes)
-        .saturating_add(new_bytes)
-        > max_bytes
-}
-
-#[cfg(feature = "postgres")]
-async fn get_stored_bytes(conn: &mut DbConnection, owner_id: &str) -> Result<i64, DbError> {
-    diesel::sql_query(
-        "SELECT (COALESCE((SELECT SUM(OCTET_LENGTH(payload)) FROM encrypted_sync WHERE account_id = $1), 0) \
-         + COALESCE((SELECT SUM(OCTET_LENGTH(payload)) FROM encrypted_sync_change WHERE account_id = $1), 0))::BIGINT AS bytes",
-    )
-    .bind::<diesel::sql_types::Text, _>(owner_id)
-    .get_result::<StoredBytes>(conn)
-    .await
-    .map(|result| result.bytes)
+    stored_bytes - previous_bytes + new_bytes as i64 > max_bytes
 }
 
 pub async fn exists(conn: &mut DbConnection, owner_id: &str) -> Result<bool, DbError> {
@@ -263,18 +208,15 @@ pub async fn create(conn: &mut DbConnection, document: &EncryptedSync) -> Result
 pub async fn revisions(
     conn: &mut DbConnection,
     owner: &str,
-) -> Result<Vec<(String, i64)>, DbError> {
-    Ok(diesel::sql_query(concat!(
-        "SELECT collection AS name, ",
+) -> Result<Vec<EncryptedSyncCollectionRevision>, DbError> {
+    diesel::sql_query(concat!(
+        "SELECT collection, ",
         latest_revision!(),
         " AS revision FROM encrypted_sync WHERE account_id = $1 ORDER BY collection",
     ))
     .bind::<diesel::sql_types::Text, _>(owner)
-    .load::<CollectionRevision>(conn)
-    .await?
-    .into_iter()
-    .map(|row| (row.name, row.revision))
-    .collect())
+    .load(conn)
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -284,18 +226,12 @@ pub async fn save(
     collection_name: &str,
     expected_revision: i64,
     new_payload: &str,
-    max_account_bytes: usize,
+    max_account_bytes: i64,
     activity: Option<(&str, i64)>,
     write: Option<(&str, i64)>,
 ) -> Result<SaveResult, DbError> {
     conn.transaction(async |conn| {
-        use crate::schema::account;
-
-        // Serialize quota checks for this account across processes and database backends.
-        diesel::update(account::table.filter(account::id.eq(owner_id)))
-            .set(account::id.eq(account::id))
-            .execute(conn)
-            .await?;
+        lock_account(conn, owner_id).await?;
 
         let existing = get_stored_collection(conn, owner_id, collection_name).await?;
         if existing
@@ -308,9 +244,9 @@ pub async fn save(
         }
 
         let stored_bytes = get_stored_bytes(conn, owner_id).await?;
-        let previous_bytes = existing.as_ref().map_or(0, |document| {
-            document.bytes.saturating_add(document.change_bytes)
-        });
+        let previous_bytes = existing
+            .as_ref()
+            .map_or(0, |document| document.bytes + document.change_bytes);
         if exceeds_storage_quota(
             stored_bytes,
             previous_bytes,
@@ -423,30 +359,21 @@ pub async fn find_write(
         .optional()
 }
 
-/// Delete a collection and its appended changes. Returns whether it existed.
+/// Delete a collection. Its appended changes and receipts go with it. Returns
+/// whether it existed.
 pub async fn delete(
     conn: &mut DbConnection,
     owner_id: &str,
     collection_name: &str,
 ) -> Result<bool, DbError> {
-    conn.transaction(async |conn| {
-        diesel::delete(
-            encrypted_sync_change::table
-                .filter(encrypted_sync_change::account_id.eq(owner_id))
-                .filter(encrypted_sync_change::collection.eq(collection_name)),
-        )
-        .execute(conn)
-        .await?;
-        let deleted = diesel::delete(
-            encrypted_sync
-                .filter(account_id.eq(owner_id))
-                .filter(collection.eq(collection_name)),
-        )
-        .execute(conn)
-        .await?;
-        Ok(deleted > 0)
-    })
-    .await
+    let deleted = diesel::delete(
+        encrypted_sync
+            .filter(account_id.eq(owner_id))
+            .filter(collection.eq(collection_name)),
+    )
+    .execute(conn)
+    .await?;
+    Ok(deleted > 0)
 }
 
 /// Read a collection for a client holding revision `since`. When the change log
@@ -487,7 +414,7 @@ pub async fn read_since(
                     )
                 };
                 let first = if incremental { since } else { base };
-                let changes: Vec<(i64, String)> = encrypted_sync_change::table
+                let changes: Vec<EncryptedSyncChange> = encrypted_sync_change::table
                     .filter(encrypted_sync_change::account_id.eq(owner_id))
                     .filter(encrypted_sync_change::collection.eq(collection_name))
                     .filter(encrypted_sync_change::revision.gt(first))
@@ -501,7 +428,7 @@ pub async fn read_since(
                     .await?;
                 let contiguous = changes
                     .iter()
-                    .map(|(change, _)| *change)
+                    .map(|change| change.revision)
                     .eq((first + 1)..=revision);
                 Ok::<_, DbError>(match (payload, contiguous) {
                     (Some(None), _) | (_, false) => None,
@@ -615,7 +542,7 @@ pub async fn append_change(
     collection_name: &str,
     expected_revision: i64,
     new_payload: &str,
-    max_account_bytes: usize,
+    max_account_bytes: i64,
     activity: Option<(&str, i64)>,
     now: i64,
     write_id: Option<&str>,
@@ -633,13 +560,7 @@ pub async fn append_change(
         return Ok(SaveResult::FullUploadRequired);
     }
     conn.transaction(async |conn| {
-        use crate::schema::account;
-
-        // Serialize with full uploads and quota checks for this account.
-        diesel::update(account::table.filter(account::id.eq(owner_id)))
-            .set(account::id.eq(account::id))
-            .execute(conn)
-            .await?;
+        lock_account(conn, owner_id).await?;
 
         let Some(existing) = get_stored_collection(conn, owner_id, collection_name).await? else {
             return Ok(SaveResult::FullUploadRequired);
@@ -647,11 +568,8 @@ pub async fn append_change(
         if existing.revision != expected_revision {
             return Ok(SaveResult::Conflict);
         }
-        let Ok(new_bytes) = i64::try_from(new_payload.len()) else {
-            return Ok(SaveResult::FullUploadRequired);
-        };
         if existing.changes >= MAX_COLLECTION_CHANGES
-            || existing.change_bytes.saturating_add(new_bytes)
+            || existing.change_bytes + new_payload.len() as i64
                 > existing.bytes.max(MIN_CHANGE_LOG_BYTES)
             || !all_sessions_read_changes(conn, owner_id, now).await?
         {
@@ -713,6 +631,8 @@ pub async fn clear_legacy_collection(
                 .await?;
         }
         "playlists" => {
+            // Early SQLite servers did not enforce foreign keys, so members
+            // can outlive their playlist.
             diesel::delete(
                 playlist_video_member::table.filter(playlist_video_member::account_id.eq(owner_id)),
             )
@@ -753,126 +673,81 @@ pub async fn has_legacy_data(conn: &mut DbConnection, owner_id: &str) -> Result<
     };
     use diesel::dsl::exists;
 
-    if diesel::select(exists(
-        subscription::table.filter(subscription::account_id.eq(owner_id)),
-    ))
-    .get_result(conn)
-    .await?
-    {
-        return Ok(true);
-    }
-    if diesel::select(exists(
-        playlist::table.filter(playlist::account_id.eq(owner_id)),
-    ))
-    .get_result(conn)
-    .await?
-    {
-        return Ok(true);
-    }
-    if diesel::select(exists(
-        playlist_video_member::table.filter(playlist_video_member::account_id.eq(owner_id)),
-    ))
-    .get_result(conn)
-    .await?
-    {
-        return Ok(true);
-    }
-    if diesel::select(exists(
-        playlist_bookmark::table.filter(playlist_bookmark::account_id.eq(owner_id)),
-    ))
-    .get_result(conn)
-    .await?
-    {
-        return Ok(true);
-    }
-    if diesel::select(exists(
-        watch_history::table.filter(watch_history::account_id.eq(owner_id)),
-    ))
-    .get_result(conn)
-    .await?
-    {
-        return Ok(true);
-    }
-    diesel::select(exists(
-        subscription_group::table.filter(subscription_group::account_id.eq(owner_id)),
-    ))
+    diesel::select(
+        exists(subscription::table.filter(subscription::account_id.eq(owner_id)))
+            .or(exists(
+                playlist::table.filter(playlist::account_id.eq(owner_id)),
+            ))
+            .or(exists(
+                playlist_video_member::table.filter(playlist_video_member::account_id.eq(owner_id)),
+            ))
+            .or(exists(
+                playlist_bookmark::table.filter(playlist_bookmark::account_id.eq(owner_id)),
+            ))
+            .or(exists(
+                watch_history::table.filter(watch_history::account_id.eq(owner_id)),
+            ))
+            .or(exists(
+                subscription_group::table.filter(subscription_group::account_id.eq(owner_id)),
+            )),
+    )
     .get_result(conn)
     .await
 }
 
 #[cfg(test)]
 mod tests {
-    use super::exceeds_storage_quota;
+    use super::*;
+    use crate::database::account_session;
+    use crate::models::AccountSession;
+    use crate::test_support::{connection, session};
 
-    #[actix_rt::test]
-    #[cfg_attr(
-        feature = "postgres",
-        ignore = "requires TEST_DATABASE_URL pointing at a migrated PostgreSQL test database"
-    )]
-    async fn legacy_encrypted_lookup_returns_missing_and_stored_documents() {
-        use diesel_async::{AsyncConnection, RunQueryDsl};
-
-        use crate::{DbConnection, database::account, models::Account};
-
-        #[cfg(feature = "sqlite")]
-        let mut conn = {
-            use diesel_migrations::MigrationHarness;
-
-            let mut conn = DbConnection::establish(":memory:").await.unwrap();
-            conn.spawn_blocking(|conn| {
-                conn.run_pending_migrations(crate::MIGRATIONS).unwrap();
-                Ok(())
-            })
-            .await
-            .unwrap();
-            conn
+    async fn store_history(conn: &mut DbConnection, payload: &str) {
+        let document = EncryptedSync {
+            account_id: "owner".to_owned(),
+            collection: "history".to_owned(),
+            revision: 1,
+            payload: payload.to_owned(),
         };
-        #[cfg(feature = "postgres")]
-        let mut conn = DbConnection::establish(
-            &std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be configured"),
+        create(conn, &document).await.unwrap();
+    }
+
+    async fn append(
+        conn: &mut DbConnection,
+        expected_revision: i64,
+        now: i64,
+        write_id: Option<&str>,
+    ) -> SaveResult {
+        append_change(
+            conn,
+            "owner",
+            "history",
+            expected_revision,
+            "change",
+            i64::MAX,
+            None,
+            now,
+            write_id,
         )
         .await
-        .unwrap();
+        .unwrap()
+    }
 
-        let owner_id = uuid::Uuid::now_v7().to_string();
-        let result: Result<(), diesel::result::Error> = conn
-            .transaction(async |conn| {
-                assert!(
-                    super::get_legacy_encrypted(conn, &owner_id)
-                        .await?
-                        .is_none()
-                );
-                account::insert_new_account(
-                    conn,
-                    &Account {
-                        id: owner_id.clone(),
-                        name_hash: owner_id.clone(),
-                        password_hash: None,
-                        oidc_sub: None,
-                        legacy_tokens_enabled: false,
-                        session_generation: 0,
-                    },
-                )
-                .await?;
-                diesel::sql_query(
-                    "INSERT INTO encrypted_sync_single_document (account_id, revision, payload) \
-                     VALUES ($1, 7, 'legacy-payload')",
-                )
-                .bind::<diesel::sql_types::Text, _>(&owner_id)
-                .execute(conn)
-                .await?;
-                let document = super::get_legacy_encrypted(conn, &owner_id)
-                    .await?
-                    .expect("the legacy document should be found");
-                assert_eq!(document.revision, 7);
-                assert_eq!(document.payload, "legacy-payload");
-                Err(diesel::result::Error::RollbackTransaction)
-            })
-            .await;
-        assert!(
-            matches!(result, Err(diesel::result::Error::RollbackTransaction)),
-            "unexpected lookup result: {result:?}"
-        );
+    #[actix_rt::test]
+    async fn legacy_encrypted_lookup_returns_missing_and_stored_documents() {
+        let mut conn = connection(
+            "INSERT INTO encrypted_sync_single_document (account_id, revision, payload)
+               VALUES ('owner', 7, 'legacy-payload');",
+        )
+        .await;
+        let missing = get_legacy_encrypted(&mut conn, "other").await.unwrap();
+        assert!(missing.is_none());
+        let document = get_legacy_encrypted(&mut conn, "owner")
+            .await
+            .unwrap()
+            .expect("the legacy document should be found");
+        assert_eq!(document.revision, 7);
+        assert_eq!(document.payload, "legacy-payload");
     }
 
     #[cfg(feature = "sqlite")]
@@ -880,145 +755,42 @@ mod tests {
     async fn blocked_appends_do_not_wait_for_the_write_lock() {
         use diesel_async::SimpleAsyncConnection;
 
-        use crate::database::account_session;
-        use crate::models::{AccountSession, EncryptedSync};
-
         let (database, mut writer) = crate::database::TestFileDatabase::new().await;
-        writer
-            .batch_execute(
-                "INSERT INTO account (id, name_hash, password_hash, oidc_sub) \
-                 VALUES ('account-a', 'hash-a', NULL, NULL);",
-            )
+        store_history(&mut writer, "full").await;
+        // A session of an older client that has never read appended changes.
+        account_session::create(&mut writer, &session("old-client", 100))
             .await
             .unwrap();
-        super::create(
-            &mut writer,
-            &EncryptedSync {
-                account_id: "account-a".to_owned(),
-                collection: "history".to_owned(),
-                revision: 1,
-                payload: "full".to_owned(),
-            },
-        )
-        .await
-        .unwrap();
-        // A session of an older client that has never read appended changes.
-        account_session::create(
-            &mut writer,
-            &AccountSession {
-                id: "old-client".to_owned(),
-                account_id: "account-a".to_owned(),
-                device_id: "old-device".to_owned(),
-                encrypted_device_info: None,
-                created_at: 100,
-                last_active_at: 100,
-                expires_at: 500_000,
-                revoked_at: None,
-                legacy: false,
-                generation: 0,
-                pending_pairing: false,
-            },
-        )
-        .await
-        .unwrap();
         let mut reader = database.connect_without_waiting().await;
         // Stale revisions keep the conflict response older clients expect.
-        let stale = super::append_change(
-            &mut reader,
-            "account-a",
-            "history",
-            0,
-            "change",
-            usize::MAX,
-            None,
-            1_000,
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(stale, super::SaveResult::Conflict);
+        assert_eq!(
+            append(&mut reader, 0, 1_000, None).await,
+            SaveResult::Conflict
+        );
 
         writer.batch_execute("BEGIN IMMEDIATE;").await.unwrap();
-        let result = super::append_change(
-            &mut reader,
-            "account-a",
-            "history",
-            1,
-            "change",
-            usize::MAX,
-            None,
-            1_000,
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(result, super::SaveResult::FullUploadRequired);
+        assert_eq!(
+            append(&mut reader, 1, 1_000, None).await,
+            SaveResult::FullUploadRequired
+        );
     }
 
-    #[cfg(feature = "sqlite")]
     #[actix_rt::test]
     async fn idle_sessions_do_not_block_appends() {
-        use diesel_async::SimpleAsyncConnection;
-
-        use crate::database::account_session;
-        use crate::models::{AccountSession, EncryptedSync};
-
-        let (_database, mut conn) = crate::database::TestFileDatabase::new().await;
-        conn.batch_execute(
-            "INSERT INTO account (id, name_hash, password_hash, oidc_sub) \
-             VALUES ('account-a', 'hash-a', NULL, NULL);",
-        )
-        .await
-        .unwrap();
-        super::create(
-            &mut conn,
-            &EncryptedSync {
-                account_id: "account-a".to_owned(),
-                collection: "history".to_owned(),
-                revision: 1,
-                payload: "full".to_owned(),
-            },
-        )
-        .await
-        .unwrap();
+        let mut conn = connection("").await;
+        store_history(&mut conn, "full").await;
         let now = 100 * 24 * 60 * 60 * 1000;
-        let idle_since = now - super::APPEND_BLOCKER_IDLE_MS;
+        let idle_since = now - APPEND_BLOCKER_IDLE_MS;
         // An older client that has never read appended changes, last used
         // exactly at the cutoff.
-        account_session::create(
-            &mut conn,
-            &AccountSession {
-                id: "old-client".to_owned(),
-                account_id: "account-a".to_owned(),
-                device_id: "old-device".to_owned(),
-                encrypted_device_info: None,
-                created_at: idle_since,
-                last_active_at: idle_since,
-                expires_at: now * 2,
-                revoked_at: None,
-                legacy: false,
-                generation: 0,
-                pending_pairing: false,
-            },
-        )
-        .await
-        .unwrap();
-        let append = async |conn: &mut crate::DbConnection, revision: i64, now: i64| {
-            super::append_change(
-                conn,
-                "account-a",
-                "history",
-                revision,
-                "change",
-                usize::MAX,
-                None,
-                now,
-                None,
-            )
-            .await
-            .unwrap()
+        let old_client = AccountSession {
+            expires_at: now * 2,
+            ..session("old-client", idle_since)
         };
-        assert_eq!(append(&mut conn, 1, now).await, super::SaveResult::Saved);
+        account_session::create(&mut conn, &old_client)
+            .await
+            .unwrap();
+        assert_eq!(append(&mut conn, 1, now, None).await, SaveResult::Saved);
 
         // Once the device is used again, it could miss the next change.
         assert!(
@@ -1027,85 +799,50 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(
-            append(&mut conn, 2, now).await,
-            super::SaveResult::FullUploadRequired
+            append(&mut conn, 2, now, None).await,
+            SaveResult::FullUploadRequired
         );
     }
 
-    #[cfg(feature = "sqlite")]
     #[actix_rt::test]
     async fn appended_changes_leave_receipts_until_they_expire() {
-        use diesel_async::SimpleAsyncConnection;
-
-        use crate::models::EncryptedSync;
-
-        let (_database, mut conn) = crate::database::TestFileDatabase::new().await;
-        conn.batch_execute(
-            "INSERT INTO account (id, name_hash, password_hash, oidc_sub) \
-             VALUES ('account-a', 'hash-a', NULL, NULL);",
-        )
-        .await
-        .unwrap();
-        super::create(
-            &mut conn,
-            &EncryptedSync {
-                account_id: "account-a".to_owned(),
-                collection: "history".to_owned(),
-                revision: 1,
-                payload: "payload".to_owned(),
-            },
-        )
-        .await
-        .unwrap();
+        let mut conn = connection("").await;
+        store_history(&mut conn, "payload").await;
         let appended = "appended-change-1";
-        let result = super::append_change(
-            &mut conn,
-            "account-a",
-            "history",
-            1,
-            "change",
-            usize::MAX,
-            None,
-            1,
-            Some(appended),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result, super::SaveResult::Saved);
         assert_eq!(
-            super::find_write(&mut conn, "account-a", "history", appended)
+            append(&mut conn, 1, 1, Some(appended)).await,
+            SaveResult::Saved
+        );
+        assert_eq!(
+            find_write(&mut conn, "owner", "history", appended)
                 .await
                 .unwrap(),
             Some(2)
         );
 
         // A later upload drops the receipts that have expired.
-        let later = 2 + super::WRITE_RECEIPT_RETENTION_MS;
-        let result = super::save(
+        let later = 2 + WRITE_RECEIPT_RETENTION_MS;
+        let result = save(
             &mut conn,
-            "account-a",
+            "owner",
             "history",
             2,
             "payload",
-            usize::MAX,
+            i64::MAX,
             None,
             Some(("full-upload-00001", later)),
         )
         .await
         .unwrap();
-        assert_eq!(result, super::SaveResult::Saved);
-        assert_eq!(
-            super::find_write(&mut conn, "account-a", "history", appended)
-                .await
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            super::find_write(&mut conn, "account-a", "history", "full-upload-00001")
-                .await
-                .unwrap(),
-            Some(3)
-        );
+        assert_eq!(result, SaveResult::Saved);
+        for (write_id, revision) in [(appended, None), ("full-upload-00001", Some(3))] {
+            assert_eq!(
+                find_write(&mut conn, "owner", "history", write_id)
+                    .await
+                    .unwrap(),
+                revision
+            );
+        }
     }
 
     #[cfg(feature = "sqlite")]
@@ -1113,47 +850,16 @@ mod tests {
     async fn appends_do_not_rewrite_the_stored_collection() {
         use diesel_async::SimpleAsyncConnection;
 
-        use crate::models::EncryptedSync;
-
         let (database, mut conn) = crate::database::TestFileDatabase::new().await;
-        conn.batch_execute(
-            "INSERT INTO account (id, name_hash, password_hash, oidc_sub) \
-             VALUES ('account-a', 'hash-a', NULL, NULL);",
-        )
-        .await
-        .unwrap();
         let payload = "x".repeat(1024 * 1024);
-        super::create(
-            &mut conn,
-            &EncryptedSync {
-                account_id: "account-a".to_owned(),
-                collection: "history".to_owned(),
-                revision: 1,
-                payload: payload.clone(),
-            },
-        )
-        .await
-        .unwrap();
+        store_history(&mut conn, &payload).await;
         conn.batch_execute("PRAGMA wal_checkpoint(TRUNCATE);")
             .await
             .unwrap();
 
         // SQLite stores revision 1 in zero bytes, so writing revision 2 into
         // the collection row would rewrite its whole payload.
-        let result = super::append_change(
-            &mut conn,
-            "account-a",
-            "history",
-            1,
-            "change",
-            usize::MAX,
-            None,
-            1,
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(result, super::SaveResult::Saved);
+        assert_eq!(append(&mut conn, 1, 1, None).await, SaveResult::Saved);
         let written = std::fs::metadata(format!("{}-wal", database.url))
             .unwrap()
             .len();
@@ -1162,64 +868,37 @@ mod tests {
             "appending a change wrote {written} bytes"
         );
 
+        let stored = revisions(&mut conn, "owner").await.unwrap();
         assert_eq!(
-            super::revisions(&mut conn, "account-a").await.unwrap(),
-            [("history".to_owned(), 2)]
+            (stored[0].collection.as_str(), stored[0].revision),
+            ("history", 2)
         );
-        let change = vec![(2, "change".to_owned())];
+        for (since, full_payload) in [(1, None), (0, Some(payload.clone()))] {
+            assert_eq!(
+                read_since(&mut conn, "owner", "history", since)
+                    .await
+                    .unwrap(),
+                Some(CollectionRead {
+                    revision: 2,
+                    base_revision: 1,
+                    payload: full_payload,
+                    changes: vec![EncryptedSyncChange {
+                        revision: 2,
+                        payload: "change".to_owned(),
+                    }],
+                })
+            );
+        }
         assert_eq!(
-            super::read_since(&mut conn, "account-a", "history", 1)
-                .await
-                .unwrap(),
-            Some(super::CollectionRead {
-                revision: 2,
-                base_revision: 1,
-                payload: None,
-                changes: change.clone(),
-            })
-        );
-        assert_eq!(
-            super::read_since(&mut conn, "account-a", "history", 0)
-                .await
-                .unwrap(),
-            Some(super::CollectionRead {
-                revision: 2,
-                base_revision: 1,
-                payload: Some(payload.clone()),
-                changes: change,
-            })
-        );
-        assert_eq!(
-            super::get_full(&mut conn, "account-a", "history")
-                .await
-                .unwrap(),
+            get_full(&mut conn, "owner", "history").await.unwrap(),
             Some((2, 1, payload))
         );
-        let stale = super::append_change(
-            &mut conn,
-            "account-a",
-            "history",
-            1,
-            "late",
-            usize::MAX,
-            None,
-            1,
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(stale, super::SaveResult::Conflict);
+        assert_eq!(append(&mut conn, 1, 1, None).await, SaveResult::Conflict);
     }
 
     #[test]
     fn storage_quota_accounts_for_replaced_payload() {
         assert!(!exceeds_storage_quota(120, 20, 28, 128));
         assert!(exceeds_storage_quota(120, 20, 29, 128));
-    }
-
-    #[test]
-    fn storage_quota_rejects_invalid_database_sizes() {
-        assert!(exceeds_storage_quota(-1, 0, 1, 128));
-        assert!(exceeds_storage_quota(1, -1, 1, 128));
     }
 }

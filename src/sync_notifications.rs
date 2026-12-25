@@ -1,93 +1,45 @@
 use std::{
     collections::HashMap,
-    future::Future,
-    pin::Pin,
     sync::{LazyLock, Mutex},
-    task::{Context, Poll, Waker},
 };
 
-struct WaiterState {
+use tokio::sync::oneshot;
+
+struct Waiter {
     device: String,
-    waker: Option<Waker>,
+    sender: oneshot::Sender<()>,
 }
 
-static WAITERS: LazyLock<Mutex<HashMap<String, HashMap<String, WaiterState>>>> =
+/// The requests waiting for a change, by account.
+static WAITERS: LazyLock<Mutex<HashMap<String, Vec<Waiter>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub struct ChangeWaiter {
-    account: String,
-    id: String,
+/// Resolves once [`notify`] reports a change for this account and device.
+pub fn wait_for_change(account: &str, device: &str) -> oneshot::Receiver<()> {
+    let (sender, receiver) = oneshot::channel();
+    let mut waiters = WAITERS.lock().unwrap();
+    let entries = waiters.entry(account.to_owned()).or_default();
+    // Drop the waiters of requests that ended without a change.
+    entries.retain(|waiter| !waiter.sender.is_closed());
+    entries.push(Waiter {
+        device: device.to_owned(),
+        sender,
+    });
+    receiver
 }
-impl ChangeWaiter {
-    pub fn new(account: &str, device: &str) -> Self {
-        let id = uuid::Uuid::now_v7().to_string();
-        WAITERS
-            .lock()
-            .unwrap()
-            .entry(account.into())
-            .or_default()
-            .insert(
-                id.clone(),
-                WaiterState {
-                    device: device.into(),
-                    waker: None,
-                },
-            );
-        Self {
-            account: account.into(),
-            id,
-        }
-    }
-}
-impl Future for ChangeWaiter {
-    type Output = ();
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let mut waiters = WAITERS.lock().unwrap();
-        if let Some(slot) = waiters
-            .get_mut(&self.account)
-            .and_then(|entries| entries.get_mut(&self.id))
-        {
-            slot.waker = Some(cx.waker().clone());
-            Poll::Pending
-        } else {
-            Poll::Ready(())
-        }
-    }
-}
-impl Drop for ChangeWaiter {
-    fn drop(&mut self) {
-        let mut waiters = WAITERS.lock().unwrap();
-        if let Some(entries) = waiters.get_mut(&self.account) {
-            entries.remove(&self.id);
-            if entries.is_empty() {
-                waiters.remove(&self.account);
-            }
-        }
-    }
-}
+
 pub fn notify(account: &str, recipient: Option<&str>) {
-    let mut ready = Vec::new();
-    {
-        let mut waiters = WAITERS.lock().unwrap();
-        if let Some(entries) = waiters.get_mut(account) {
-            entries.retain(|_, entry| {
-                if recipient.is_none_or(|device| device == entry.device) {
-                    if let Some(waker) = entry.waker.take() {
-                        ready.push(waker);
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
-            if entries.is_empty() {
-                waiters.remove(account);
-            }
-        }
+    let mut waiters = WAITERS.lock().unwrap();
+    let Some(entries) = waiters.get_mut(account) else {
+        return;
+    };
+    for waiter in entries.extract_if(.., |waiter| {
+        recipient.is_none_or(|device| device == waiter.device)
+    }) {
+        let _ = waiter.sender.send(());
     }
-    // Wake outside the mutex so polling cannot reenter it while locked.
-    for waker in ready {
-        waker.wake();
+    if entries.is_empty() {
+        waiters.remove(account);
     }
 }
 
@@ -96,27 +48,27 @@ mod tests {
     use super::*;
     #[actix_rt::test]
     async fn change_before_poll_is_not_lost_and_accounts_are_isolated() {
-        let a = ChangeWaiter::new("a", "phone");
-        let b = ChangeWaiter::new("b", "phone");
+        let a = wait_for_change("a", "phone");
+        let b = wait_for_change("b", "phone");
         notify("a", None);
         actix_web::rt::time::timeout(std::time::Duration::from_millis(50), a)
             .await
+            .unwrap()
             .unwrap();
         assert!(
             actix_web::rt::time::timeout(std::time::Duration::from_millis(5), b)
                 .await
                 .is_err()
         );
-        assert!(!WAITERS.lock().unwrap().contains_key("a"));
-        assert!(!WAITERS.lock().unwrap().contains_key("b"));
     }
     #[actix_rt::test]
     async fn device_request_does_not_wake_another_device() {
-        let phone = ChangeWaiter::new("targeted", "phone");
-        let laptop = ChangeWaiter::new("targeted", "laptop");
+        let phone = wait_for_change("targeted", "phone");
+        let laptop = wait_for_change("targeted", "laptop");
         notify("targeted", Some("phone"));
         actix_web::rt::time::timeout(std::time::Duration::from_millis(50), phone)
             .await
+            .unwrap()
             .unwrap();
         assert!(
             actix_web::rt::time::timeout(std::time::Duration::from_millis(5), laptop)

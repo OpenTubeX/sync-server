@@ -2,6 +2,11 @@ name: Create and publish a Docker image
 
 on:
   push:
+    branches: [main]
+    # The image only contains the server binary.
+    paths-ignore: ["**.md"]
+  # Publishes an image tagged with the name of the selected branch.
+  workflow_dispatch:
 
 jobs:
   build-and-push-image:

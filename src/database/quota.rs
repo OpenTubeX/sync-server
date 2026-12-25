@@ -49,15 +49,15 @@ pub async fn count_playlist_videos(
         .await
 }
 
-/// Serialize quota-checked writes of one account until the transaction ends.
+/// Serialize writes of one account until the transaction ends.
 ///
-/// Call this first inside the transaction that writes and then counts. Under
-/// PostgreSQL's default isolation, concurrent transactions don't see each
-/// other's uncommitted rows, so each would pass the count on its own and together
-/// exceed the quota. Updating the account row takes a row lock that the others
-/// wait for. SQLite already serializes writers; there it just takes the write
-/// lock up front.
-pub async fn lock_account_quota(conn: &mut DbConnection, owner_id: &str) -> Result<(), DbError> {
+/// Call this first inside the transaction. Under PostgreSQL's default
+/// isolation, concurrent transactions don't see each other's uncommitted rows,
+/// so each would pass a quota check on its own and together exceed the quota.
+/// Updating the account row takes a row lock that the others wait for. SQLite
+/// already serializes writers; there it takes the write lock up front, because
+/// a transaction that reads first fails at once when another one is writing.
+pub async fn lock_account(conn: &mut DbConnection, owner_id: &str) -> Result<(), DbError> {
     use crate::schema::account::dsl::*;
 
     diesel::update(account.filter(id.eq(owner_id)))
@@ -68,24 +68,23 @@ pub async fn lock_account_quota(conn: &mut DbConnection, owner_id: &str) -> Resu
     Ok(())
 }
 
-/// Whether an account holds more rows than the per-table quota allows.
-///
-/// Callers check the rows that actually exist rather than predicting how many a
-/// batch will add, because every bulk write path is an upsert.
-pub fn exceeds_row_quota(stored_rows: i64) -> bool {
-    stored_rows > MAX_ROWS_PER_ACCOUNT
-}
+/// Like [`lock_account`], but returns `false` once a password change has
+/// replaced the account's sessions of `generation`.
+pub async fn lock_account_generation(
+    conn: &mut DbConnection,
+    owner_id: &str,
+    generation: i64,
+) -> Result<bool, DbError> {
+    use crate::schema::account::dsl::*;
 
-#[cfg(test)]
-mod tests {
-    use super::{MAX_ROWS_PER_ACCOUNT, exceeds_row_quota};
+    let locked = diesel::update(
+        account
+            .filter(id.eq(owner_id))
+            .filter(session_generation.eq(generation)),
+    )
+    .set(session_generation.eq(session_generation))
+    .execute(conn)
+    .await?;
 
-    #[test]
-    fn quota_allows_up_to_the_limit() {
-        assert!(!exceeds_row_quota(0));
-        assert!(!exceeds_row_quota(MAX_ROWS_PER_ACCOUNT - 1));
-        assert!(!exceeds_row_quota(MAX_ROWS_PER_ACCOUNT));
-        assert!(exceeds_row_quota(MAX_ROWS_PER_ACCOUNT + 1));
-        assert!(exceeds_row_quota(i64::MAX));
-    }
+    Ok(locked == 1)
 }

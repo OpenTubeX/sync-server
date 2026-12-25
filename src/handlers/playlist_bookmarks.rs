@@ -43,9 +43,7 @@ impl ScopedHandler for PlaylistBookmarksHandler {
 async fn get_playlist_bookmarks(account: Account, pool: WebData) -> HandlerResult<impl Responder> {
     let mut conn = get_db_conn!(pool);
 
-    let playlists = get_playlist_bookmarks_by_account_id(&mut conn, &account.id)
-        .await
-        .map_err(HandlerError::database)?;
+    let playlists = get_playlist_bookmarks_by_account_id(&mut conn, &account.id).await?;
 
     let playlists: Vec<_> = playlists
         .iter()
@@ -65,9 +63,7 @@ async fn get_playlist_bookmark(
     let mut conn = get_db_conn!(pool);
 
     let Some((playlist, channel)) =
-        get_playlist_bookmark_by_id(&mut conn, &playlist_id, &account.id)
-            .await
-            .map_err(HandlerError::database)?
+        get_playlist_bookmark_by_id(&mut conn, &playlist_id, &account.id).await?
     else {
         return Err(HandlerError::BookmarkNotExists);
     };
@@ -87,9 +83,7 @@ async fn create_playlist_bookmark(
         validate_public_playlist_information_if_changed(&pool, playlist.into_inner()).await?;
     let mut conn = get_db_conn!(pool);
 
-    create_or_update_channel(&mut conn, &playlist.uploader)
-        .await
-        .map_err(HandlerError::database)?;
+    create_or_update_channel(&mut conn, &playlist.uploader).await?;
 
     create_or_update_public_playlist(
         &mut conn,
@@ -98,11 +92,8 @@ async fn create_playlist_bookmark(
             .clone()
             .into_public_playlist(&playlist.uploader.id),
     )
-    .await
-    .map_err(HandlerError::database)?;
-    create_playlist_bookmark_by_playlist_id(&mut conn, &playlist.playlist.id, &account.id)
-        .await
-        .map_err(HandlerError::database)?;
+    .await?;
+    create_playlist_bookmark_by_playlist_id(&mut conn, &playlist.playlist.id, &account.id).await?;
 
     Ok(HttpResponse::Ok().json(playlist))
 }
@@ -116,9 +107,7 @@ async fn delete_playlist_bookmark(
 ) -> HandlerResult<impl Responder> {
     let mut conn = get_db_conn!(pool);
 
-    delete_playlist_bookmark_by_playlist_id(&mut conn, &playlist_id, &account.id)
-        .await
-        .map_err(HandlerError::database)?;
+    delete_playlist_bookmark_by_playlist_id(&mut conn, &playlist_id, &account.id).await?;
 
     Ok(HttpResponse::Ok())
 }

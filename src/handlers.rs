@@ -9,7 +9,7 @@ use actix_web::{
 };
 use utoipa_actix_web::scope::Scope;
 
-use crate::{models::Account, oidc::OidcError};
+use crate::{database::quota::MAX_ROWS_PER_ACCOUNT, models::Account, oidc::OidcError};
 
 pub mod encrypted_sync;
 pub mod health;
@@ -63,6 +63,8 @@ pub enum HandlerError {
     ValidationErrorWithContext(String),
     #[error("encrypted sync collection changed; retry with the latest revision")]
     EncryptedSyncConflict,
+    #[error("playbackSpeeds is read-only; save channel playback speeds in settings")]
+    EncryptedSyncReadOnly,
     #[error("encrypted sync collection is too large")]
     EncryptedSyncTooLarge,
     #[error(
@@ -124,6 +126,7 @@ impl ResponseError for HandlerError {
             Self::ValidationError => StatusCode::BAD_REQUEST,
             Self::ValidationErrorWithContext(_) => StatusCode::BAD_REQUEST,
             Self::EncryptedSyncConflict => StatusCode::CONFLICT,
+            Self::EncryptedSyncReadOnly => StatusCode::METHOD_NOT_ALLOWED,
             Self::EncryptedSyncTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::EncryptedSyncChangesPending => StatusCode::CONFLICT,
             Self::EncryptedSyncFullUploadRequired => StatusCode::PRECONDITION_FAILED,
@@ -146,8 +149,14 @@ impl ResponseError for HandlerError {
 
     fn error_response(&self) -> actix_web::HttpResponse {
         let mut response = actix_web::HttpResponse::build(self.status_code());
-        if matches!(self, Self::DatabaseBusy) {
-            response.insert_header((actix_web::http::header::RETRY_AFTER, "30"));
+        match self {
+            Self::DatabaseBusy => {
+                response.insert_header((actix_web::http::header::RETRY_AFTER, "30"));
+            }
+            Self::EncryptedSyncReadOnly => {
+                response.insert_header((actix_web::http::header::ALLOW, "GET"));
+            }
+            _ => {}
         }
         response
             .insert_header(actix_web::http::header::ContentType::plaintext())
@@ -165,6 +174,10 @@ impl HandlerError {
             log::error!("database error: {error}");
             Self::InternalDatabaseError
         }
+    }
+
+    pub fn invalid(message: &str) -> Self {
+        Self::ValidationErrorWithContext(message.to_owned())
     }
 
     /// Every pooled connection may be waiting for the write lock, so a pool
@@ -216,24 +229,14 @@ pub fn check_bulk_size(len: usize) -> HandlerResult<()> {
     Ok(())
 }
 
-/// Fail fast when an account is *already* over its quota.
+/// Check the rows that an account already stores.
 ///
-/// Deliberately does not charge for the incoming batch. All the bulk write paths
-/// are upserts, so a client re-syncing data it already stored adds no rows;
-/// charging the batch up front would reject those re-syncs even though they
-/// change nothing, and would do so precisely when an account is near its limit.
-/// [`check_stored_rows`] does the authoritative check after the writes.
-pub fn check_already_over_quota(stored_rows: i64) -> HandlerResult<()> {
-    check_stored_rows(stored_rows)
-}
-
-/// Authoritative quota check, for use after the writes inside a transaction.
-///
-/// Counting the rows that actually exist is exact regardless of how many of the
-/// incoming entries were updates rather than inserts. Returning an error from
-/// inside the transaction rolls the writes back.
+/// Bulk writes are upserts, so the check does not charge for the incoming
+/// batch: that would reject clients near the limit that upload data again
+/// which they already stored. Call this before the expensive part of a write
+/// to fail early, and after it, inside the transaction, to roll back the batch.
 pub fn check_stored_rows(stored_rows: i64) -> HandlerResult<()> {
-    if crate::database::quota::exceeds_row_quota(stored_rows) {
+    if stored_rows > MAX_ROWS_PER_ACCOUNT {
         return Err(HandlerError::StorageQuotaExceeded);
     }
 
@@ -341,6 +344,8 @@ mod tests {
 
         let pool = Pool::builder()
             .max_size(1)
+            // Connect before the short timeout applies.
+            .min_idle(1)
             .connection_timeout(std::time::Duration::from_millis(10))
             .build(AsyncDieselConnectionManager::<crate::DbConnection>::new(
                 ":memory:",
