@@ -51,6 +51,9 @@ pub struct RateLimiter<K = IpAddr> {
     max_requests: u32,
     window: Duration,
     max_tracked_clients: usize,
+    /// Keep the counters and refuse new clients at the cap, instead of starting
+    /// over. For keys that an attacker can't create in bulk, such as accounts.
+    pub refuse_when_full: bool,
     /// Resolve client addresses from `X-Forwarded-For` instead of the peer.
     ///
     /// Carried here rather than read from the global config on every request, so
@@ -77,6 +80,7 @@ impl<K: Eq + Hash> RateLimiter<K> {
             max_requests,
             window,
             max_tracked_clients,
+            refuse_when_full: false,
             trust_forwarded_for: false,
             trusted_proxy_hops: 1,
         }
@@ -94,9 +98,14 @@ impl<K: Eq + Hash> RateLimiter<K> {
         // addresses is still live beyond the cap, drop everything rather than
         // refusing unknown addresses, which would let an attacker with a large
         // address pool lock every legitimate user out of login.
-        if windows.len() >= self.max_tracked_clients {
+        if windows.len() >= self.max_tracked_clients
+            && !(self.refuse_when_full && windows.contains_key(&client))
+        {
             windows.retain(|_, window| now.duration_since(window.started_at) < self.window);
             if windows.len() >= self.max_tracked_clients {
+                if self.refuse_when_full {
+                    return false;
+                }
                 log::warn!(
                     "rate limiter tracked more than {} live clients; resetting counters. \
                      Rate limit at the reverse proxy as well.",
@@ -214,6 +223,18 @@ mod tests {
 
         // a fresh client is still served rather than rejected outright
         assert!(limiter.check(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))));
+    }
+
+    /// Many accounts must not reset the counters of accounts at their limit.
+    #[test]
+    fn full_limiter_can_keep_its_counters() {
+        let mut limiter = RateLimiter::with_capacity(1, WINDOW, 2);
+        limiter.refuse_when_full = true;
+
+        assert!(limiter.allow("a"));
+        assert!(limiter.allow("b"));
+        assert!(!limiter.allow("c"));
+        assert!(!limiter.allow("a"));
     }
 
     #[test]

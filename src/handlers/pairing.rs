@@ -35,7 +35,10 @@ const MAX_ENCRYPTED_PAYLOAD_LENGTH: usize = 2048;
 const MAX_PAIRING_REQUESTS_PER_MINUTE: u32 = 120;
 
 static PAIRING_RATE_LIMITER: LazyLock<RateLimiter<String>> = LazyLock::new(|| {
-    RateLimiter::with_capacity(MAX_PAIRING_REQUESTS_PER_MINUTE, WINDOW, MAX_TRACKED_CLIENTS)
+    let mut limiter =
+        RateLimiter::with_capacity(MAX_PAIRING_REQUESTS_PER_MINUTE, WINDOW, MAX_TRACKED_CLIENTS);
+    limiter.refuse_when_full = true;
+    limiter
 });
 
 pub struct PairingHandler {}

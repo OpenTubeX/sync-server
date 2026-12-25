@@ -469,10 +469,11 @@ async fn get_sync_changes(
     query: web::Query<ChangesQuery>,
 ) -> HandlerResult<impl Responder> {
     // Register before reading the durable cursor so concurrent commits cannot be missed.
-    let changed = wait_for_change(&account.id, &session.device_id);
+    let mut waiter = wait_for_change(&account.id, &session.device_id);
     let mut cursor = change_cursor(&pool, &account.id, &session.device_id).await?;
     if cursor == query.since {
-        let _ = actix_web::rt::time::timeout(std::time::Duration::from_secs(25), changed).await;
+        let timeout = std::time::Duration::from_secs(25);
+        let _ = actix_web::rt::time::timeout(timeout, &mut waiter.changed).await;
         // Recheck revocation/expiry after the wait and never hold a DB connection while idle.
         authenticate_session(&req, &pool).await?;
         cursor = change_cursor(&pool, &account.id, &session.device_id).await?;

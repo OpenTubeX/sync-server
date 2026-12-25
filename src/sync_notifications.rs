@@ -14,18 +14,41 @@ struct Waiter {
 static WAITERS: LazyLock<Mutex<HashMap<String, Vec<Waiter>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Resolves once [`notify`] reports a change for this account and device.
-pub fn wait_for_change(account: &str, device: &str) -> oneshot::Receiver<()> {
-    let (sender, receiver) = oneshot::channel();
-    let mut waiters = WAITERS.lock().unwrap();
-    let entries = waiters.entry(account.to_owned()).or_default();
-    // Drop the waiters of requests that ended without a change.
-    entries.retain(|waiter| !waiter.sender.is_closed());
-    entries.push(Waiter {
-        device: device.to_owned(),
-        sender,
-    });
-    receiver
+/// A registered request, which leaves the registry when it ends.
+pub struct ChangeWaiter {
+    account: String,
+    /// Resolves once [`notify`] reports a change for this account and device.
+    pub changed: oneshot::Receiver<()>,
+}
+
+pub fn wait_for_change(account: &str, device: &str) -> ChangeWaiter {
+    let (sender, changed) = oneshot::channel();
+    WAITERS
+        .lock()
+        .unwrap()
+        .entry(account.to_owned())
+        .or_default()
+        .push(Waiter {
+            device: device.to_owned(),
+            sender,
+        });
+    ChangeWaiter {
+        account: account.to_owned(),
+        changed,
+    }
+}
+
+impl Drop for ChangeWaiter {
+    fn drop(&mut self) {
+        self.changed.close();
+        let mut waiters = WAITERS.lock().unwrap();
+        if let Some(entries) = waiters.get_mut(&self.account) {
+            entries.retain(|waiter| !waiter.sender.is_closed());
+            if entries.is_empty() {
+                waiters.remove(&self.account);
+            }
+        }
+    }
 }
 
 pub fn notify(account: &str, recipient: Option<&str>) {
@@ -48,30 +71,33 @@ mod tests {
     use super::*;
     #[actix_rt::test]
     async fn change_before_poll_is_not_lost_and_accounts_are_isolated() {
-        let a = wait_for_change("a", "phone");
-        let b = wait_for_change("b", "phone");
+        let mut a = wait_for_change("a", "phone");
+        let mut b = wait_for_change("b", "phone");
         notify("a", None);
-        actix_web::rt::time::timeout(std::time::Duration::from_millis(50), a)
+        actix_web::rt::time::timeout(std::time::Duration::from_millis(50), &mut a.changed)
             .await
             .unwrap()
             .unwrap();
         assert!(
-            actix_web::rt::time::timeout(std::time::Duration::from_millis(5), b)
+            actix_web::rt::time::timeout(std::time::Duration::from_millis(5), &mut b.changed)
                 .await
                 .is_err()
         );
+        drop((a, b));
+        assert!(!WAITERS.lock().unwrap().contains_key("a"));
+        assert!(!WAITERS.lock().unwrap().contains_key("b"));
     }
     #[actix_rt::test]
     async fn device_request_does_not_wake_another_device() {
-        let phone = wait_for_change("targeted", "phone");
-        let laptop = wait_for_change("targeted", "laptop");
+        let mut phone = wait_for_change("targeted", "phone");
+        let mut laptop = wait_for_change("targeted", "laptop");
         notify("targeted", Some("phone"));
-        actix_web::rt::time::timeout(std::time::Duration::from_millis(50), phone)
+        actix_web::rt::time::timeout(std::time::Duration::from_millis(50), &mut phone.changed)
             .await
             .unwrap()
             .unwrap();
         assert!(
-            actix_web::rt::time::timeout(std::time::Duration::from_millis(5), laptop)
+            actix_web::rt::time::timeout(std::time::Duration::from_millis(5), &mut laptop.changed)
                 .await
                 .is_err()
         );
