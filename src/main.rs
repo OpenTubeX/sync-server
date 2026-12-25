@@ -517,9 +517,7 @@ mod tests {
             "INSERT INTO account (id, name_hash) VALUES ('owner', 'owner-hash');
              INSERT INTO encrypted_sync (account_id, collection, revision, payload)
                VALUES ('owner', 'settings', 1, 'settings-ciphertext'),
-                      ('owner', 'playbackSpeeds', 1, 'speeds-ciphertext');
-             INSERT INTO encrypted_sync_single_document (account_id, revision, payload)
-               VALUES ('owner', 1, 'legacy-ciphertext');",
+                      ('owner', 'playbackSpeeds', 1, 'speeds-ciphertext');",
         )
         .unwrap();
         conn
@@ -535,14 +533,12 @@ mod tests {
         let playback_speed_table = "sqlite_master WHERE name = 'channel_playback_speed'";
         assert_eq!(table_count(&mut conn, playback_speed_table), 0);
         assert_eq!(table_count(&mut conn, "encrypted_sync"), 2);
-        assert_eq!(table_count(&mut conn, "encrypted_sync_single_document"), 1);
         // Later migrations are reverted first.
         while table_count(&mut conn, playback_speed_table) == 0 {
             conn.revert_last_migration(super::MIGRATIONS).unwrap();
         }
         assert_eq!(table_count(&mut conn, "channel_playback_speed"), 0);
         assert_eq!(table_count(&mut conn, "encrypted_sync"), 2);
-        assert_eq!(table_count(&mut conn, "encrypted_sync_single_document"), 1);
         assert!(foreign_keys_enabled(&mut conn));
         assert_eq!(table_count(&mut conn, "pragma_foreign_key_check"), 0);
     }
@@ -567,7 +563,6 @@ mod tests {
         );
         assert_eq!(table_count(&mut conn, "channel_playback_speed"), 1);
         assert_eq!(table_count(&mut conn, "encrypted_sync"), 2);
-        assert_eq!(table_count(&mut conn, "encrypted_sync_single_document"), 1);
         conn.batch_execute("DELETE FROM channel_playback_speed;")
             .unwrap();
         conn.run_pending_migrations(super::MIGRATIONS).unwrap();
