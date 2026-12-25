@@ -53,8 +53,11 @@ impl ScopedHandler for WatchHistoryHandler {
 async fn store_watch_history_items(
     pool: &WebData,
     account_id: &str,
-    items: Vec<ExtendedWatchHistoryItem>,
+    mut items: Vec<ExtendedWatchHistoryItem>,
 ) -> HandlerResult<()> {
+    // Uploads lock the shared channels in this order, so that concurrent ones
+    // cannot deadlock on PostgreSQL.
+    items.sort_by(|a, b| a.video.uploader.id.cmp(&b.video.uploader.id));
     let (entries, mut videos): (Vec<_>, Vec<_>) = items
         .into_iter()
         .map(|item| {
@@ -75,9 +78,11 @@ async fn store_watch_history_items(
     conn.transaction::<_, HandlerError, _>(async |conn| {
         lock_account_quota(conn, account_id).await?;
         for (entry, video, verified) in izip!(&entries, &videos, &verified) {
-            create_or_update_channel(conn, &video.uploader).await?;
+            if verified.channel {
+                create_or_update_channel(conn, &video.uploader).await?;
+            }
             let video = video.into();
-            if *verified {
+            if verified.video {
                 create_or_update_video(conn, &video).await?;
             } else {
                 create_video_if_missing(conn, &video).await?;

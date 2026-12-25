@@ -177,22 +177,32 @@ fn validate_channel_information(
     Ok(channel)
 }
 
+/// What a feed confirmed about a video.
+#[derive(Clone, Copy)]
+pub struct Verified {
+    pub channel: bool,
+    pub video: bool,
+}
+
 /// Check the videos that differ from their stored copy against the feeds of
 /// their channels, and give every video the canonical name of its channel.
 ///
 /// Takes the pooled connection to return it before the network round-trips, so
 /// that a batch of slow ones never occupies it.
 ///
-/// Returns, per video, whether its metadata may replace a stored copy. That is
-/// only true for videos the feed confirmed. Other metadata is client-supplied,
-/// and videos are shared between accounts, so callers must only insert those
-/// when no copy exists yet.
+/// Returns, per video, what may replace a stored copy. Other video metadata is
+/// client-supplied, and videos are shared between accounts, so callers must only
+/// insert those when no copy exists yet.
 pub async fn validate_videos(
     mut conn: PooledConnection<'_, DbConnection>,
     videos: &mut [CreateVideo],
-) -> HandlerResult<Vec<bool>> {
+) -> HandlerResult<Vec<Verified>> {
     if !CONFIG.validate_submitted_metadata {
-        return Ok(vec![true; videos.len()]);
+        let verified = Verified {
+            channel: true,
+            video: true,
+        };
+        return Ok(vec![verified; videos.len()]);
     }
 
     let mut changed = Vec::with_capacity(videos.len());
@@ -219,9 +229,16 @@ pub async fn validate_videos(
         .iter_mut()
         .zip(changed)
         .map(|(video, changed)| match feeds.get(&video.uploader.id) {
-            Some(feed) => validate_video_against_feed(video, changed, feed),
-            // The video and its channel both equal their stored copies.
-            None => Ok(false),
+            Some(feed) => Ok(Verified {
+                channel: true,
+                video: validate_video_against_feed(video, changed, feed)?,
+            }),
+            // Both equalled their stored copies, but another request may have
+            // corrected those since.
+            None => Ok(Verified {
+                channel: false,
+                video: false,
+            }),
         })
         .collect()
 }

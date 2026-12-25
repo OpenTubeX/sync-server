@@ -1,6 +1,6 @@
 use actix_web::{HttpResponse, Responder, delete, get, middleware::from_fn, patch, post, web};
 use diesel_async::AsyncConnection;
-use itertools::Itertools;
+use itertools::{Itertools, izip};
 use utoipa_actix_web::scope;
 
 use crate::{
@@ -201,14 +201,17 @@ async fn add_to_playlist(
 ) -> HandlerResult<impl Responder> {
     let mut video_datas = video_datas.into_inner();
     check_bulk_size(video_datas.len())?;
+    // Uploads lock the shared channels in this order, so that concurrent ones
+    // cannot deadlock on PostgreSQL.
+    video_datas.sort_by(|a, b| a.uploader.id.cmp(&b.uploader.id));
 
     let mut conn = get_db_conn!(pool);
     get_owned_playlist_or_error(&mut conn, &playlist_id, &account.id).await?;
     check_already_over_quota(count_playlist_videos(&mut conn, &account.id).await?)?;
     let verified = validate_videos(conn, &mut video_datas).await?;
-    let channels: Vec<_> = video_datas
-        .iter()
-        .map(|video| &video.uploader)
+    let channels: Vec<_> = izip!(&video_datas, &verified)
+        .filter(|(_, verified)| verified.channel)
+        .map(|(video, _)| &video.uploader)
         .unique()
         .collect();
 
@@ -229,7 +232,8 @@ async fn add_to_playlist(
             create_or_update_channel(conn, channel).await?;
         }
         for (video, verified) in video_datas.iter().zip(&verified) {
-            add_video_to_playlist(conn, playlist_id, account_id, &video.into(), *verified).await?;
+            add_video_to_playlist(conn, playlist_id, account_id, &video.into(), verified.video)
+                .await?;
         }
 
         // Authoritative check on the rows that now exist. Playlist members are

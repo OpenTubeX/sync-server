@@ -80,6 +80,9 @@ async fn subscribe_bulk(
 ) -> HandlerResult<impl Responder> {
     let mut channels = channels.into_inner();
     check_bulk_size(channels.len())?;
+    // Uploads lock the shared channels in this order, so that concurrent ones
+    // cannot deadlock on PostgreSQL.
+    channels.sort_by(|a, b| a.id.cmp(&b.id));
 
     let mut conn = get_db_conn!(pool);
     check_already_over_quota(count_subscriptions(&mut conn, &account.id).await?)?;
