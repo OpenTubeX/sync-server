@@ -279,11 +279,16 @@ fn back_up_sqlite_before_migration(conn: &mut diesel::SqliteConnection, latest_v
         return;
     }
 
-    let escaped_path = backup_path.replace('\'', "''");
+    // A failed attempt leaves an incomplete file, which must not pass for a
+    // backup when the server starts again.
+    let unfinished_path = format!("{backup_path}.unfinished");
+    let _ = std::fs::remove_file(&unfinished_path);
+    let escaped_path = unfinished_path.replace('\'', "''");
     conn.batch_execute(&format!("VACUUM INTO '{escaped_path}'"))
         .unwrap_or_else(|error| {
             panic!("failed to create migration backup at {backup_path}: {error}")
         });
+    std::fs::rename(unfinished_path, &backup_path).expect("failed to name the migration backup");
     log::info!("created pre-migration backup at {backup_path}");
 }
 
