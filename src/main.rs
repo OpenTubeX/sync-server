@@ -126,12 +126,7 @@ async fn main() -> io::Result<()> {
     };
 
     // run database migrations (must be done BEFORE the server is started!)
-    run_migrations(
-        &pool,
-        &CONFIG.database_url,
-        CONFIG.migration_approval.as_deref(),
-    )
-    .await;
+    run_migrations(&pool, CONFIG.migration_approval.as_deref()).await;
     handlers::session::start_expired_session_cleanup(pool.clone());
 
     if let Some(oidc) = &CONFIG.oidc {
@@ -269,12 +264,16 @@ fn require_migration_approval(
 }
 
 #[cfg(feature = "sqlite")]
-fn back_up_sqlite_before_migration(
-    conn: &mut diesel::SqliteConnection,
-    database_url: &str,
-    latest_version: &str,
-) {
-    let backup_path = format!("{database_url}.pre-migration-{latest_version}");
+fn back_up_sqlite_before_migration(conn: &mut diesel::SqliteConnection, latest_version: &str) {
+    use diesel::prelude::*;
+
+    // `database_url` may be a `sqlite://` or `file:` URL instead of a path.
+    let database_path = diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(
+        "(SELECT file FROM pragma_database_list WHERE name = 'main')",
+    ))
+    .get_result::<String>(conn)
+    .expect("failed to look up the database file");
+    let backup_path = format!("{database_path}.pre-migration-{latest_version}");
     if Path::new(&backup_path).exists() {
         log::info!("using existing pre-migration backup at {backup_path}");
         return;
@@ -288,7 +287,7 @@ fn back_up_sqlite_before_migration(
     log::info!("created pre-migration backup at {backup_path}");
 }
 
-async fn run_migrations(pool: &DbPool, database_url: &str, approval: Option<&str>) {
+async fn run_migrations(pool: &DbPool, approval: Option<&str>) {
     // https://github.com/diesel-rs/diesel_async/discussions/268
     //
     // Leave out the URL, which contains the password for PostgreSQL.
@@ -300,7 +299,6 @@ async fn run_migrations(pool: &DbPool, database_url: &str, approval: Option<&str
     #[cfg(feature = "sqlite")]
     {
         let mut conn = conn;
-        let database_url = database_url.to_owned();
         let approval = approval.map(str::to_owned);
         conn.spawn_blocking(move |conn| {
             let pending = conn.pending_migrations(MIGRATIONS).unwrap();
@@ -316,11 +314,7 @@ async fn run_migrations(pool: &DbPool, database_url: &str, approval: Option<&str
             )
             .unwrap_or_else(|message| panic!("{message}"));
             if has_applied_migrations && !pending_versions.is_empty() {
-                back_up_sqlite_before_migration(
-                    conn,
-                    &database_url,
-                    pending_versions.last().unwrap(),
-                );
+                back_up_sqlite_before_migration(conn, pending_versions.last().unwrap());
             }
             conn.run_migrations(&pending).unwrap();
             Ok(())
@@ -331,8 +325,6 @@ async fn run_migrations(pool: &DbPool, database_url: &str, approval: Option<&str
 
     #[cfg(feature = "postgres")]
     {
-        // Only the SQLite pre-migration backup needs the URL.
-        let _ = database_url;
         // must be spawned blocking, otherwise this would raise 'can call blocking only when running on the multi-threaded runtime': see https://github.com/rwf2/Rocket/pull/2648
         let approval = approval.map(str::to_owned);
         actix_web::rt::task::spawn_blocking(move || {
@@ -484,6 +476,29 @@ mod tests {
         assert!(require_migration_approval(true, &pending, None).is_err());
         assert!(require_migration_approval(true, &pending, Some("20260721")).is_err());
         assert!(require_migration_approval(true, &pending, Some("20260721,20260722")).is_ok());
+    }
+
+    /// Regression test: the backup path of a `sqlite://` URL was invalid, so
+    /// the server refused every approved migration.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn migration_backups_accept_sqlite_urls() {
+        use diesel::Connection;
+        use diesel::connection::SimpleConnection;
+
+        let path = std::env::temp_dir().join(format!("sync-test-{}.sqlite", uuid::Uuid::now_v7()));
+        let url = format!("sqlite://{}", path.display());
+        let mut conn = diesel::SqliteConnection::establish(&url).unwrap();
+        conn.batch_execute("CREATE TABLE account (id TEXT); INSERT INTO account VALUES ('owner');")
+            .unwrap();
+
+        super::back_up_sqlite_before_migration(&mut conn, "1");
+
+        let backup = format!("{}.pre-migration-1", path.display());
+        let mut copy = diesel::SqliteConnection::establish(&backup).unwrap();
+        assert_eq!(table_count(&mut copy, "account"), 1);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(backup).unwrap();
     }
 
     #[cfg(feature = "sqlite")]
