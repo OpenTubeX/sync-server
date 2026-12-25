@@ -25,7 +25,7 @@ use crate::{
         check_stored_rows, user::auth_middleware,
     },
     models::{Account, Channel, SubscriptionGroup},
-    validation::{channels_requiring_validation, dedup_channels, validate_channel_against_youtube},
+    validation::validate_channels,
 };
 
 pub struct SubscriptionsHandler {}
@@ -80,22 +80,13 @@ async fn subscribe_bulk(
 ) -> HandlerResult<impl Responder> {
     let mut channels = channels.into_inner();
     check_bulk_size(channels.len())?;
-    dedup_channels(&mut channels);
+    // Uploads lock the shared channels in this order, so that concurrent ones
+    // cannot deadlock on PostgreSQL.
+    channels.sort_by(|a, b| a.id.cmp(&b.id));
 
-    // Work out what needs validating, then release the connection before the
-    // network round-trips so that a slow batch cannot hold one for minutes.
-    let pending = {
-        let mut conn = get_db_conn!(pool);
-        check_already_over_quota(
-            count_subscriptions(&mut conn, &account.id)
-                .await
-                .map_err(HandlerError::database)?,
-        )?;
-        channels_requiring_validation(&mut conn, &channels).await
-    };
-    for index in pending {
-        validate_channel_against_youtube(&mut channels[index]).await?;
-    }
+    let mut conn = get_db_conn!(pool);
+    check_already_over_quota(count_subscriptions(&mut conn, &account.id).await?)?;
+    validate_channels(conn, &mut channels).await?;
 
     let mut conn = get_db_conn!(pool);
     conn.transaction::<_, HandlerError, _>(async |conn| {
@@ -148,22 +139,9 @@ async fn subscribe(
 ) -> HandlerResult<impl Responder> {
     let mut channel = channel.into_inner();
 
-    // verify that the provided information is valid, without holding a
-    // connection across the YouTube round-trip
-    let needs_validation = {
-        let mut conn = get_db_conn!(pool);
-        check_already_over_quota(
-            count_subscriptions(&mut conn, &account.id)
-                .await
-                .map_err(HandlerError::database)?,
-        )?;
-        !channels_requiring_validation(&mut conn, std::slice::from_ref(&channel))
-            .await
-            .is_empty()
-    };
-    if needs_validation {
-        validate_channel_against_youtube(&mut channel).await?;
-    }
+    let mut conn = get_db_conn!(pool);
+    check_already_over_quota(count_subscriptions(&mut conn, &account.id).await?)?;
+    validate_channels(conn, std::slice::from_mut(&mut channel)).await?;
 
     let mut conn = get_db_conn!(pool);
     // Mirrors the bulk path: without an authoritative post-write check inside a

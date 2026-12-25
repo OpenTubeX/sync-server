@@ -9,8 +9,8 @@
 use std::{
     borrow::Cow,
     collections::HashMap,
-    ops::DerefMut,
     sync::{LazyLock, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 use openidconnect::{
@@ -27,9 +27,12 @@ use openidconnect::{
 
 use crate::config::OidcConfig;
 
+/// How long a login may take at the provider before the server forgets it.
+const CHALLENGE_TTL: Duration = Duration::from_mins(30);
+
 #[allow(clippy::type_complexity)]
 static CHALLENGES_STORE: LazyLock<
-    Mutex<HashMap<String, (PkceCodeVerifier, Nonce, RedirectUrl, String)>>,
+    Mutex<HashMap<String, (Instant, PkceCodeVerifier, Nonce, RedirectUrl, String)>>,
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static CLIENT: OnceLock<ApplicationOidcClient> = OnceLock::new();
@@ -131,11 +134,20 @@ pub async fn authenticate_oidc_user_request(
         .set_redirect_uri(Cow::Borrowed(&redirect_uri))
         .url();
 
-    CHALLENGES_STORE.lock().unwrap().deref_mut().insert(
+    let mut challenges = CHALLENGES_STORE.lock().unwrap();
+    // Users who abandon a login never reach the callback that removes it.
+    challenges.retain(|_, (started_at, ..)| started_at.elapsed() < CHALLENGE_TTL);
+    challenges.insert(
         state.secret().to_string(),
         // we store extra state for the app here that we can restore at
         // the callback from the OIDC provider and forwarded back to the app
-        (pkce_verifier, nonce, redirect_uri, app_state_extra),
+        (
+            Instant::now(),
+            pkce_verifier,
+            nonce,
+            redirect_uri,
+            app_state_extra,
+        ),
     );
 
     Ok(auth_url.to_string())
@@ -155,7 +167,7 @@ pub async fn check_oidc_auth_request(
         return Err(OidcError::OidcNotInitialized);
     };
 
-    let Some((pkce_verifier, nonce, redirect_uri, app_state_extra)) =
+    let Some((_, pkce_verifier, nonce, redirect_uri, app_state_extra)) =
         CHALLENGES_STORE.lock().unwrap().remove(state)
     else {
         return Err(OidcError::InvalidSession);

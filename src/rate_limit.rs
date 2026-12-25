@@ -14,7 +14,7 @@
 //! count.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -30,21 +30,12 @@ const MAX_TRACKED_CLIENTS: usize = 100_000;
 ///
 /// A single IPv6 allocation is routinely a /64 or larger, so keying on the full
 /// address would let one host rotate through addresses for unlimited login
-/// attempts. IPv4 is keyed on the full address.
-fn client_bucket(client: IpAddr) -> [u8; 8] {
-    match client {
-        IpAddr::V4(address) => {
-            let mut bucket = [0u8; 8];
-            bucket[..4].copy_from_slice(&address.octets());
-            // tag so that an IPv4 address cannot collide with a /64 prefix
-            bucket[4] = 1;
-            bucket
-        }
-        IpAddr::V6(address) => {
-            let mut bucket = [0u8; 8];
-            bucket.copy_from_slice(&address.octets()[..8]);
-            bucket
-        }
+/// attempts. IPv4 is keyed on the full address, also when a proxy that listens
+/// on a dual-stack socket reports it as IPv6 (`::ffff:203.0.113.7`).
+fn client_bucket(client: IpAddr) -> IpAddr {
+    match client.to_canonical() {
+        IpAddr::V6(address) => Ipv6Addr::from_bits(address.to_bits() & (!0 << 64)).into(),
+        address => address,
     }
 }
 
@@ -54,7 +45,7 @@ struct Window {
 }
 
 pub struct RateLimiter {
-    windows: Mutex<HashMap<[u8; 8], Window>>,
+    windows: Mutex<HashMap<IpAddr, Window>>,
     max_requests: u32,
     window: Duration,
     max_tracked_clients: usize,
@@ -197,13 +188,25 @@ mod tests {
         assert!(limiter.check(other_prefix));
     }
 
+    /// Regression test: IPv4 clients behind a dual-stack proxy shared one
+    /// bucket, so a single one could keep everyone else from signing in.
+    #[test]
+    fn ipv4_mapped_addresses_have_their_own_buckets() {
+        let limiter = RateLimiter::new(1, WINDOW);
+        let mapped = |octet| IpAddr::V6(Ipv4Addr::new(203, 0, 113, octet).to_ipv6_mapped());
+
+        assert!(limiter.check(mapped(1)));
+        assert!(limiter.check(mapped(2)));
+        assert!(!limiter.check(mapped(1)));
+    }
+
     #[test]
     fn ipv4_does_not_collide_with_an_ipv6_prefix() {
         let limiter = RateLimiter::new(1, WINDOW);
 
-        // an IPv6 /64 of all zeroes would otherwise share a key with 0.0.0.0
-        let v4: IpAddr = "0.0.0.0".parse().unwrap();
-        let v6: IpAddr = "::".parse().unwrap();
+        // the first bytes of this /64 were the key of the IPv4 address
+        let v4: IpAddr = "32.1.2.3".parse().unwrap();
+        let v6: IpAddr = "2001:203:100::1".parse().unwrap();
 
         assert!(limiter.check(v4));
         assert!(limiter.check(v6));

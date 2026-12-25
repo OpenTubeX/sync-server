@@ -57,8 +57,6 @@ pub enum HandlerError {
     InternalDatabaseError,
     #[error("the database is busy; try again shortly")]
     DatabaseBusy,
-    #[error("internal database error: {0}")]
-    InternalDatabaseErrorWithContext(String),
     #[error("provided metadata seems to be wrong")]
     ValidationError,
     #[error("provided metadata seems to be wrong: {0}")]
@@ -123,7 +121,6 @@ impl ResponseError for HandlerError {
             Self::NotInWatchHistory => StatusCode::NOT_FOUND,
             Self::InternalDatabaseError => StatusCode::INTERNAL_SERVER_ERROR,
             Self::DatabaseBusy => StatusCode::SERVICE_UNAVAILABLE,
-            Self::InternalDatabaseErrorWithContext(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::ValidationError => StatusCode::BAD_REQUEST,
             Self::ValidationErrorWithContext(_) => StatusCode::BAD_REQUEST,
             Self::EncryptedSyncConflict => StatusCode::CONFLICT,
@@ -245,10 +242,7 @@ pub fn check_stored_rows(stored_rows: i64) -> HandlerResult<()> {
 
 impl From<diesel::result::Error> for HandlerError {
     fn from(error: diesel::result::Error) -> Self {
-        if is_database_busy(&error) {
-            return Self::database(error);
-        }
-        Self::InternalDatabaseErrorWithContext(error.to_string())
+        Self::database(error)
     }
 }
 

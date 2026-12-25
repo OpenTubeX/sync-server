@@ -83,10 +83,9 @@ async fn create_playlist_bookmark(
     pool: WebData,
     playlist: web::Json<ExtendedPublicPlaylist>,
 ) -> HandlerResult<impl Responder> {
-    let mut conn = get_db_conn!(pool);
-
     let playlist =
-        validate_public_playlist_information_if_changed(&mut conn, playlist.into_inner()).await?;
+        validate_public_playlist_information_if_changed(&pool, playlist.into_inner()).await?;
+    let mut conn = get_db_conn!(pool);
 
     create_or_update_channel(&mut conn, &playlist.uploader)
         .await

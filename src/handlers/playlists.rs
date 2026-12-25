@@ -1,6 +1,6 @@
 use actix_web::{HttpResponse, Responder, delete, get, middleware::from_fn, patch, post, web};
 use diesel_async::AsyncConnection;
-use itertools::Itertools;
+use itertools::{Itertools, izip};
 use utoipa_actix_web::scope;
 
 use crate::{
@@ -20,8 +20,8 @@ use crate::{
         HandlerError, HandlerResult, ScopedHandler, check_already_over_quota, check_bulk_size,
         check_stored_rows, user::auth_middleware,
     },
-    models::{Account, Channel, Playlist},
-    validation::{validate_videos_against_youtube, videos_requiring_validation},
+    models::{Account, Playlist},
+    validation::validate_videos,
 };
 
 pub struct PlaylistsHandler {}
@@ -89,9 +89,7 @@ async fn get_playlists(account: Account, pool: WebData) -> HandlerResult<impl Re
 
     let mut extended_playlists: Vec<ExtendedPlaylist> = vec![];
     for playlist in &playlists {
-        let video_count = get_playlist_video_count(&mut conn, &playlist.id, &account.id)
-            .await
-            .unwrap_or(-1);
+        let video_count = get_playlist_video_count(&mut conn, &playlist.id, &account.id).await?;
         let extended_playlist = ExtendedPlaylist::from_playlist(playlist, video_count as u64);
         extended_playlists.push(extended_playlist);
     }
@@ -167,9 +165,8 @@ async fn update_playlist(
 
     match update_existing_playlist(&mut conn, &playlist, &account.id).await {
         Ok(playlist) => {
-            let video_count = get_playlist_video_count(&mut conn, &playlist.id, &account.id)
-                .await
-                .unwrap_or(-1);
+            let video_count =
+                get_playlist_video_count(&mut conn, &playlist.id, &account.id).await?;
             let extended_playlist = ExtendedPlaylist::from_playlist(&playlist, video_count as u64);
             Ok(HttpResponse::Ok().json(extended_playlist))
         }
@@ -202,43 +199,25 @@ async fn add_to_playlist(
     playlist_id: web::Path<String>,
     video_datas: web::Json<Vec<CreateVideo>>,
 ) -> HandlerResult<impl Responder> {
-    let video_datas = video_datas.into_inner();
+    let mut video_datas = video_datas.into_inner();
     check_bulk_size(video_datas.len())?;
+    // Uploads lock the shared channels in this order, so that concurrent ones
+    // cannot deadlock on PostgreSQL.
+    video_datas.sort_by(|a, b| a.uploader.id.cmp(&b.uploader.id));
 
-    // one RSS fetch per distinct uploader rather than per video
-    let mut groups: Vec<(Channel, Vec<CreateVideo>)> = video_datas
-        .into_iter()
-        .sorted_by(|a, b| Ord::cmp(&a.uploader.id, &b.uploader.id))
-        .chunk_by(|video| video.uploader.clone())
-        .into_iter()
-        .map(|(channel, videos)| (channel, videos.collect()))
+    let mut conn = get_db_conn!(pool);
+    get_owned_playlist_or_error(&mut conn, &playlist_id, &account.id).await?;
+    check_already_over_quota(count_playlist_videos(&mut conn, &account.id).await?)?;
+    let verified = validate_videos(conn, &mut video_datas).await?;
+    let channels: Vec<_> = izip!(&video_datas, &verified)
+        .filter(|(_, verified)| verified.channel)
+        .map(|(video, _)| &video.uploader)
+        .unique()
         .collect();
-
-    // Decide what needs validating, then release the connection before the
-    // network round-trips so a slow batch cannot hold one for minutes.
-    let mut needs_validation = Vec::with_capacity(groups.len());
-    {
-        let mut conn = get_db_conn!(pool);
-        get_owned_playlist_or_error(&mut conn, &playlist_id, &account.id).await?;
-        check_already_over_quota(
-            count_playlist_videos(&mut conn, &account.id)
-                .await
-                .map_err(HandlerError::database)?,
-        )?;
-        for (_, videos) in &groups {
-            needs_validation.push(videos_requiring_validation(&mut conn, videos).await);
-        }
-    }
-
-    let mut verified = Vec::with_capacity(groups.len());
-    for ((channel, videos), needs_validation) in groups.iter_mut().zip(&needs_validation) {
-        verified.push(validate_videos_against_youtube(videos, needs_validation, channel).await?);
-    }
 
     let mut conn = get_db_conn!(pool);
     conn.transaction::<_, HandlerError, _>(async |conn| {
-        let (groups, verified, playlist_id, account_id) =
-            (&groups, &verified, &*playlist_id, &account.id);
+        let (playlist_id, account_id) = (&*playlist_id, &account.id);
         lock_account_quota(conn, account_id)
             .await
             .map_err(HandlerError::database)?;
@@ -248,17 +227,13 @@ async fn add_to_playlist(
         // error instead of PlaylistNotExists.
         get_owned_playlist_or_error(conn, playlist_id, account_id).await?;
 
-        for ((channel, videos), verified) in groups.iter().zip(verified) {
-            // store channel information first before storing video to ensure data integrity
-            create_or_update_channel(conn, channel)
-                .await
-                .map_err(HandlerError::database)?;
-
-            for (video, verified) in videos.iter().zip(verified) {
-                add_video_to_playlist(conn, playlist_id, account_id, &video.into(), *verified)
-                    .await
-                    .map_err(HandlerError::database)?;
-            }
+        // store channel information first before storing video to ensure data integrity
+        for channel in &channels {
+            create_or_update_channel(conn, channel).await?;
+        }
+        for (video, verified) in video_datas.iter().zip(&verified) {
+            add_video_to_playlist(conn, playlist_id, account_id, &video.into(), verified.video)
+                .await?;
         }
 
         // Authoritative check on the rows that now exist. Playlist members are
