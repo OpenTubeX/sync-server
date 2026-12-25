@@ -103,14 +103,6 @@ pub struct CollectionRead {
 }
 
 #[derive(QueryableByName)]
-pub struct LegacyEncryptedSync {
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
-    pub revision: i64,
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    pub payload: String,
-}
-
-#[derive(QueryableByName)]
 struct StoredCollection {
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     revision: i64,
@@ -174,27 +166,9 @@ fn exceeds_storage_quota(
 pub async fn exists(conn: &mut DbConnection, owner_id: &str) -> Result<bool, DbError> {
     use diesel::dsl::exists as query_exists;
 
-    if diesel::select(query_exists(encrypted_sync.filter(account_id.eq(owner_id))))
+    diesel::select(query_exists(encrypted_sync.filter(account_id.eq(owner_id))))
         .get_result(conn)
-        .await?
-    {
-        return Ok(true);
-    }
-
-    Ok(get_legacy_encrypted(conn, owner_id).await?.is_some())
-}
-
-pub async fn get_legacy_encrypted(
-    conn: &mut DbConnection,
-    owner_id: &str,
-) -> Result<Option<LegacyEncryptedSync>, DbError> {
-    diesel::sql_query(
-        "SELECT revision, payload FROM encrypted_sync_single_document WHERE account_id = $1",
-    )
-    .bind::<diesel::sql_types::Text, _>(owner_id)
-    .get_result(conn)
-    .await
-    .optional()
+        .await
 }
 
 pub async fn create(conn: &mut DbConnection, document: &EncryptedSync) -> Result<(), DbError> {
@@ -731,23 +705,6 @@ mod tests {
         )
         .await
         .unwrap()
-    }
-
-    #[actix_rt::test]
-    async fn legacy_encrypted_lookup_returns_missing_and_stored_documents() {
-        let mut conn = connection(
-            "INSERT INTO encrypted_sync_single_document (account_id, revision, payload)
-               VALUES ('owner', 7, 'legacy-payload');",
-        )
-        .await;
-        let missing = get_legacy_encrypted(&mut conn, "other").await.unwrap();
-        assert!(missing.is_none());
-        let document = get_legacy_encrypted(&mut conn, "owner")
-            .await
-            .unwrap()
-            .expect("the legacy document should be found");
-        assert_eq!(document.revision, 7);
-        assert_eq!(document.payload, "legacy-payload");
     }
 
     #[cfg(feature = "sqlite")]

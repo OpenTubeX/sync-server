@@ -25,23 +25,6 @@ const MAX_ENCRYPTED_SYNC_BYTES: usize = 64 * MEBIBYTE;
 const MAX_ENCRYPTED_SYNC_ACCOUNT_BYTES: i64 = 128 * 1024 * 1024;
 /// Appended changes are meant to be small; larger edits upload the collection.
 const MAX_ENCRYPTED_SYNC_CHANGE_BYTES: usize = 256 * 1024;
-// Current clients can acknowledge saved playback speeds in settings. Older
-// clients still require the deprecated collection to resume partial migrations.
-const LEGACY_ENCRYPTED_COLLECTIONS: [&str; 5] = [
-    "subscriptions",
-    "playlists",
-    "history",
-    "profiles",
-    "playlistBookmarks",
-];
-
-#[derive(Debug, Default, serde::Deserialize, utoipa::IntoParams)]
-#[into_params(parameter_in = Query)]
-struct EncryptedSyncManifestQuery {
-    /// The requesting client has successfully synced playback speeds into settings.
-    #[serde(default)]
-    playback_speeds_in_settings: bool,
-}
 
 pub struct EncryptedSyncHandler {}
 
@@ -67,7 +50,6 @@ impl ScopedHandler for EncryptedSyncHandler {
             .service(get_sync_events)
             .service(send_device_request)
             .service(acknowledge_device_request)
-            .service(get_legacy_encrypted_sync)
             .service(get_encrypted_sync_collection)
             .service(put_encrypted_sync_collection)
             .service(delete_encrypted_sync_collection)
@@ -176,57 +158,16 @@ fn collection_limit(collection: &str) -> HandlerResult<usize> {
     }
 }
 
-#[utoipa::path(params(EncryptedSyncManifestQuery), responses((status = OK, body = EncryptedSyncManifest)), security(("api_jwt_token" = [])))]
+#[utoipa::path(responses((status = OK, body = EncryptedSyncManifest)), security(("api_jwt_token" = [])))]
 #[get("")]
 async fn get_encrypted_sync_manifest(
     account: Account,
     pool: WebData,
-    query: web::Query<EncryptedSyncManifestQuery>,
 ) -> HandlerResult<impl Responder> {
     let mut conn = get_db_conn!(pool);
-    let documents = encrypted_sync::revisions(&mut conn, &account.id).await?;
-    let legacy_data = encrypted_sync::has_legacy_data(&mut conn, &account.id).await?;
-    let has_all_migrated_collections = LEGACY_ENCRYPTED_COLLECTIONS.iter().all(|name| {
-        documents
-            .iter()
-            .any(|document| document.collection == *name)
-    });
-    let has_migrated_playback_speeds = query.playback_speeds_in_settings
-        || documents
-            .iter()
-            .any(|document| document.collection == "playbackSpeeds");
-    let legacy_encrypted_data = !(has_all_migrated_collections && has_migrated_playback_speeds)
-        && encrypted_sync::get_legacy_encrypted(&mut conn, &account.id)
-            .await?
-            .is_some();
-
     Ok(web::Json(EncryptedSyncManifest {
-        collections: documents,
-        legacy_data,
-        legacy_encrypted_data,
-    }))
-}
-
-#[utoipa::path(responses((status = OK, body = EncryptedSyncCollectionResponse)), security(("api_jwt_token" = [])))]
-#[get("/legacy")]
-async fn get_legacy_encrypted_sync(
-    account: Account,
-    pool: WebData,
-) -> HandlerResult<impl Responder> {
-    let mut conn = get_db_conn!(pool);
-    let document = encrypted_sync::get_legacy_encrypted(&mut conn, &account.id).await?;
-
-    Ok(web::Json(match document {
-        Some(document) => EncryptedSyncCollectionResponse {
-            collection: "legacy".to_owned(),
-            revision: document.revision,
-            payload: Some(document.payload),
-            ..Default::default()
-        },
-        None => EncryptedSyncCollectionResponse {
-            collection: "legacy".to_owned(),
-            ..Default::default()
-        },
+        collections: encrypted_sync::revisions(&mut conn, &account.id).await?,
+        legacy_data: encrypted_sync::has_legacy_data(&mut conn, &account.id).await?,
     }))
 }
 
@@ -590,12 +531,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{SCOPED_COLLECTIONS, collection_limit, now_ms};
-    use crate::database::{
-        account_session,
-        encrypted_sync::{self, MAX_COLLECTION_CHANGES},
-        sync_event,
-    };
-    use crate::models::{AccountSession, EncryptedSync};
+    use crate::database::{account_session, encrypted_sync::MAX_COLLECTION_CHANGES, sync_event};
+    use crate::models::AccountSession;
     use crate::test_support::{client, pool, session, sign_in};
 
     #[test]
@@ -740,7 +677,6 @@ mod tests {
                 json!({
                     "collections": [{ "collection": "settings", "revision": revision + 1 }],
                     "legacy_data": false,
-                    "legacy_encrypted_data": false,
                 })
             );
             let mut conn = pool.get().await.unwrap();
@@ -752,83 +688,6 @@ mod tests {
                 assert_eq!(events[0].payload, "encrypted-activity");
             }
         }
-    }
-
-    #[actix_web::test]
-    async fn deleting_migrated_playback_speeds_does_not_restart_legacy_migration() {
-        let pool = pool(
-            "INSERT INTO encrypted_sync_single_document (account_id, revision, payload)
-               VALUES ('owner', 1, 'legacy-ciphertext');",
-        )
-        .await;
-        let token = &sign_in(&pool, &session("current", now_ms())).await;
-        let call = client(pool.clone()).await;
-        // Incomplete migrations must still expose the original document.
-        let (_, manifest) = call(get(""), token).await;
-        assert_eq!(manifest["legacy_encrypted_data"], true);
-
-        // Current collections can be uploaded, but settings alone cannot prove
-        // that the user included playback speeds in the migration.
-        for collection in [
-            "subscriptions",
-            "playlists",
-            "history",
-            "profiles",
-            "playlistBookmarks",
-            "settings",
-        ] {
-            let upload = put(
-                collection,
-                json!({ "revision": 0, "payload": "ciphertext" }),
-            );
-            assert_eq!(call(upload, token).await.0, 200);
-            // Even an existing settings ciphertext cannot prove that speeds
-            // were migrated: the user may have excluded that setting.
-            let (_, manifest) = call(get(""), token).await;
-            assert_eq!(manifest["legacy_encrypted_data"], true);
-        }
-        // A collection saved before it became read-only is still readable.
-        encrypted_sync::create(
-            &mut pool.get().await.unwrap(),
-            &EncryptedSync {
-                account_id: "owner".into(),
-                collection: "playbackSpeeds".into(),
-                revision: 1,
-                payload: "legacy-speeds-ciphertext".into(),
-            },
-        )
-        .await
-        .unwrap();
-        for deleted in [false, true] {
-            if deleted {
-                let mut conn = pool.get().await.unwrap();
-                conn.batch_execute(
-                    "DELETE FROM encrypted_sync WHERE collection = 'playbackSpeeds';",
-                )
-                .await
-                .unwrap();
-            }
-            let (_, manifest) = call(get(""), token).await;
-            assert_eq!(manifest["legacy_data"], false);
-            assert_eq!(manifest["legacy_encrypted_data"], deleted);
-            let (_, manifest) = call(get("?playback_speeds_in_settings=true"), token).await;
-            assert_eq!(manifest["legacy_encrypted_data"], false);
-            assert_eq!(
-                manifest["collections"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|entry| entry["collection"] == "playbackSpeeds"),
-                !deleted
-            );
-        }
-        let (_, collection) = call(get("/playbackSpeeds"), token).await;
-        assert_eq!(collection["revision"], 0);
-        assert!(collection["payload"].is_null());
-
-        // The legacy document stays readable for older clients.
-        let (_, legacy) = call(get("/legacy"), token).await;
-        assert_eq!(legacy["payload"], "legacy-ciphertext");
     }
 
     #[actix_web::test]
