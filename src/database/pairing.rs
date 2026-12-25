@@ -2,7 +2,7 @@ use diesel::prelude::*;
 use diesel_async::{AsyncConnection, RunQueryDsl};
 
 use crate::DbConnection;
-use crate::database::DbError;
+use crate::database::{DbError, quota::lock_account_generation};
 use crate::models::{AccountSession, PairingSession};
 use crate::schema::pairing_session::dsl::{
     account_id, approving_device_id, encrypted_payload, expires_at, id, pairing_session,
@@ -94,46 +94,16 @@ pub async fn claim(
     now: i64,
 ) -> Result<ClaimResult, DbError> {
     conn.transaction(async |conn| {
-        use crate::schema::account;
-
         // Serialize the per-account limit across workers and replicas.
-        let account_locked = diesel::update(
-            account::table
-                .filter(account::id.eq(owner_id))
-                .filter(account::session_generation.eq(candidate_session.generation)),
-        )
-        .set(account::id.eq(account::id))
-        .execute(conn)
-        .await?;
-        if account_locked != 1 {
+        if !lock_account_generation(conn, owner_id, candidate_session.generation).await? {
             return Ok(ClaimResult::Conflict);
         }
         delete_expired(conn, now).await?;
 
-        let existing = pairing_session
-            .filter(id.eq(&request.id))
-            .filter(version.eq(request.version))
-            .filter(account_id.eq(owner_id))
-            .filter(recipient_public_key.eq(&request.recipient_public_key))
-            .filter(recipient_device_id.eq(&request.recipient_device_id))
-            .filter(recipient_device_name.eq(&request.recipient_device_name))
-            .filter(expires_at.gt(now))
-            .filter(encrypted_payload.is_null())
-            .select(PairingSession::as_select())
-            .first(conn)
-            .await
-            .optional()?;
-        if let Some(session) = existing {
-            let account_session =
-                crate::database::account_session::get_or_create(conn, candidate_session).await?;
-            return Ok(ClaimResult::Claimed {
-                pairing: Box::new(session),
-                account_session: Box::new(account_session),
-            });
-        }
-
+        // Clients retry claims whose response was lost, so a repeated one succeeds.
         let active = pairing_session
             .filter(account_id.eq(owner_id))
+            .filter(id.ne(&request.id))
             .count()
             .get_result::<i64>(conn)
             .await?;
@@ -145,7 +115,7 @@ pub async fn claim(
             pairing_session
                 .filter(id.eq(&request.id))
                 .filter(version.eq(request.version))
-                .filter(account_id.is_null())
+                .filter(account_id.is_null().or(account_id.eq(owner_id)))
                 .filter(recipient_public_key.eq(&request.recipient_public_key))
                 .filter(recipient_device_id.eq(&request.recipient_device_id))
                 .filter(recipient_device_name.eq(&request.recipient_device_name))
@@ -295,39 +265,18 @@ pub async fn cancel(
     .await
 }
 
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(test)]
 mod tests {
-    use diesel::connection::SimpleConnection;
-    use diesel_async::AsyncConnection;
-    use diesel_migrations::MigrationHarness;
-
     use super::{
         ClaimResult, CreateResult, approve, cancel, claim, consume, create, delete_expired, get,
     };
     use crate::models::{AccountSession, PairingSession};
-    use crate::{DbConnection, MIGRATIONS};
-
-    async fn connection() -> DbConnection {
-        let mut conn = DbConnection::establish(":memory:").await.unwrap();
-        conn.spawn_blocking(|conn| {
-            conn.run_pending_migrations(MIGRATIONS).unwrap();
-            conn.batch_execute(
-                "PRAGMA foreign_keys = ON; \
-                 INSERT INTO account (id, name_hash, password_hash, oidc_sub) \
-                 VALUES ('account-a', 'hash-a', 'password', NULL); \
-                 INSERT INTO account (id, name_hash, password_hash, oidc_sub) \
-                 VALUES ('account-b', 'hash-b', 'password', NULL);",
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-        conn
-    }
+    use crate::test_support::connection;
 
     /// SQLite returns BUSY at once, ignoring the busy timeout, when a deferred
     /// transaction that already read tries to start writing. Pairing writes
     /// must take the write lock first so they wait for other writers instead.
+    #[cfg(feature = "sqlite")]
     #[actix_rt::test]
     async fn create_waits_for_a_concurrent_writer() {
         use diesel_async::SimpleAsyncConnection;
@@ -370,23 +319,17 @@ mod tests {
 
     fn account_session(request: &PairingSession, owner_id: &str) -> AccountSession {
         AccountSession {
-            id: request.id.clone(),
             account_id: owner_id.to_owned(),
             device_id: request.recipient_device_id.clone(),
             encrypted_device_info: Some("ciphertext".to_owned()),
-            created_at: 100,
-            last_active_at: 100,
-            expires_at: 1_000_000,
-            revoked_at: None,
-            legacy: false,
-            generation: 0,
             pending_pairing: true,
+            ..crate::test_support::session(&request.id, 100)
         }
     }
 
     #[actix_rt::test]
     async fn sessions_require_the_recipient_token_and_are_single_use() {
-        let mut conn = connection().await;
+        let mut conn = connection("").await;
         let request = session("session", 1_000);
         assert_eq!(
             create(&mut conn, &request, 100).await.unwrap(),
@@ -412,9 +355,9 @@ mod tests {
         assert!(matches!(
             claim(
                 &mut conn,
-                "account-a",
+                "owner",
                 &request,
-                &account_session(&request, "account-a"),
+                &account_session(&request, "owner"),
                 100,
             )
             .await
@@ -424,9 +367,9 @@ mod tests {
         assert_eq!(
             claim(
                 &mut conn,
-                "account-b",
+                "other",
                 &request,
-                &account_session(&request, "account-b"),
+                &account_session(&request, "other"),
                 100,
             )
             .await
@@ -434,37 +377,30 @@ mod tests {
             ClaimResult::Conflict
         );
         assert!(
-            crate::database::account_session::list_active(&mut conn, "account-a", 0, 100)
+            crate::database::account_session::list_active(&mut conn, "owner", 0, 100)
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            !approve(&mut conn, "account-b", "session", "device", "payload", 100)
+            !approve(&mut conn, "other", "session", "device", "payload", 100)
                 .await
                 .unwrap()
         );
         assert!(
-            approve(&mut conn, "account-a", "session", "device", "payload", 100)
+            approve(&mut conn, "owner", "session", "device", "payload", 100)
                 .await
                 .unwrap()
         );
         assert!(
-            approve(&mut conn, "account-a", "session", "device", "payload", 100)
+            approve(&mut conn, "owner", "session", "device", "payload", 100)
                 .await
                 .unwrap()
         );
         assert!(
-            !approve(
-                &mut conn,
-                "account-a",
-                "session",
-                "device",
-                "replacement",
-                100
-            )
-            .await
-            .unwrap()
+            !approve(&mut conn, "owner", "session", "device", "replacement", 100)
+                .await
+                .unwrap()
         );
 
         assert!(
@@ -479,7 +415,7 @@ mod tests {
             .unwrap();
         assert_eq!(payload.encrypted_payload.as_deref(), Some("payload"));
         assert_eq!(
-            crate::database::account_session::list_active(&mut conn, "account-a", 0, 100)
+            crate::database::account_session::list_active(&mut conn, "owner", 0, 100)
                 .await
                 .unwrap()
                 .len(),
@@ -495,7 +431,7 @@ mod tests {
 
     #[actix_rt::test]
     async fn claims_match_the_request_and_expired_sessions_are_unusable() {
-        let mut conn = connection().await;
+        let mut conn = connection("").await;
         let request = session("session", 200);
         assert_eq!(
             create(&mut conn, &request, 100).await.unwrap(),
@@ -506,9 +442,9 @@ mod tests {
         assert_eq!(
             claim(
                 &mut conn,
-                "account-a",
+                "owner",
                 &changed,
-                &account_session(&changed, "account-a"),
+                &account_session(&changed, "owner"),
                 100,
             )
             .await
@@ -525,9 +461,9 @@ mod tests {
         assert_eq!(
             claim(
                 &mut conn,
-                "account-a",
+                "owner",
                 &request,
-                &account_session(&request, "account-a"),
+                &account_session(&request, "owner"),
                 200,
             )
             .await
@@ -539,7 +475,7 @@ mod tests {
 
     #[actix_rt::test]
     async fn active_claims_are_bounded_per_account() {
-        let mut conn = connection().await;
+        let mut conn = connection("").await;
         for index in 0..5 {
             let request = session(&format!("session-{index}"), 1_000);
             assert_eq!(
@@ -549,9 +485,9 @@ mod tests {
             assert!(matches!(
                 claim(
                     &mut conn,
-                    "account-a",
+                    "owner",
                     &request,
-                    &account_session(&request, "account-a"),
+                    &account_session(&request, "owner"),
                     100,
                 )
                 .await
@@ -564,9 +500,9 @@ mod tests {
         assert!(matches!(
             claim(
                 &mut conn,
-                "account-a",
+                "owner",
                 &retry,
-                &account_session(&retry, "account-a"),
+                &account_session(&retry, "owner"),
                 100,
             )
             .await
@@ -582,9 +518,9 @@ mod tests {
         assert_eq!(
             claim(
                 &mut conn,
-                "account-a",
+                "owner",
                 &excess,
-                &account_session(&excess, "account-a"),
+                &account_session(&excess, "owner"),
                 100,
             )
             .await
@@ -594,9 +530,9 @@ mod tests {
         assert!(matches!(
             claim(
                 &mut conn,
-                "account-b",
+                "other",
                 &excess,
-                &account_session(&excess, "account-b"),
+                &account_session(&excess, "other"),
                 100,
             )
             .await
@@ -607,12 +543,12 @@ mod tests {
 
     #[actix_rt::test]
     async fn recipient_can_cancel_a_pending_session() {
-        let mut conn = connection().await;
+        let mut conn = connection("").await;
         let request = session("session", 1_000);
         create(&mut conn, &request, 100).await.unwrap();
-        let provisional = account_session(&request, "account-a");
+        let provisional = account_session(&request, "owner");
         assert!(matches!(
-            claim(&mut conn, "account-a", &request, &provisional, 100)
+            claim(&mut conn, "owner", &request, &provisional, 100)
                 .await
                 .unwrap(),
             ClaimResult::Claimed { .. }
@@ -626,12 +562,12 @@ mod tests {
 
     #[actix_rt::test]
     async fn expiration_removes_the_provisional_account_session() {
-        let mut conn = connection().await;
+        let mut conn = connection("").await;
         let request = session("session", 200);
         create(&mut conn, &request, 100).await.unwrap();
-        let provisional = account_session(&request, "account-a");
+        let provisional = account_session(&request, "owner");
         assert!(matches!(
-            claim(&mut conn, "account-a", &request, &provisional, 100)
+            claim(&mut conn, "owner", &request, &provisional, 100)
                 .await
                 .unwrap(),
             ClaimResult::Claimed { .. }

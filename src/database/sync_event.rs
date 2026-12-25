@@ -123,9 +123,6 @@ pub async fn acknowledge(
     target: &str,
     event: &str,
 ) -> Result<(), DbError> {
-    if target.is_empty() {
-        return Ok(());
-    }
     diesel::delete(
         sync_event
             .filter(account_id.eq(owner))
@@ -159,44 +156,23 @@ pub async fn delete_expired(conn: &mut DbConnection, now: i64) -> Result<usize, 
         .await
 }
 
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        MIGRATIONS,
         database::encrypted_sync::{SaveResult, save},
+        test_support::connection,
     };
-    use diesel::connection::SimpleConnection;
-    use diesel_async::{
-        AsyncConnection,
-        pooled_connection::{AsyncDieselConnectionManager, bb8::Pool},
-    };
-    use diesel_migrations::MigrationHarness;
+    use diesel_async::AsyncConnection;
 
     #[actix_rt::test]
     async fn events_are_atomic_bounded_expiring_and_scoped_to_account_and_recipient() {
-        let pool = Pool::builder()
-            .max_size(1)
-            .build(AsyncDieselConnectionManager::<DbConnection>::new(
-                ":memory:",
-            ))
-            .await
-            .unwrap();
-        let mut conn = pool.get().await.unwrap();
-        conn.spawn_blocking(|conn| {
-            conn.run_pending_migrations(MIGRATIONS).unwrap();
-            conn.batch_execute(
-                "INSERT INTO account (id, name_hash) VALUES ('a', 'a'), ('b', 'b'), ('c', 'c');",
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+        let mut conn = connection("INSERT INTO account (id, name_hash) VALUES ('c', 'c');").await;
         let now = 1000;
         assert_eq!(
             save(
                 &mut conn,
-                "a",
+                "owner",
                 "settings",
                 0,
                 "settings",
@@ -211,7 +187,7 @@ mod tests {
         assert_eq!(
             save(
                 &mut conn,
-                "a",
+                "owner",
                 "settings",
                 0,
                 "conflict",
@@ -224,57 +200,71 @@ mod tests {
             SaveResult::Conflict
         );
         assert_eq!(
-            list(&mut conn, "a", "phone", "", now).await.unwrap().len(),
-            1
-        );
-        assert!(
-            list(&mut conn, "b", "phone", "", now)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        append(&mut conn, "a", "phone", "video", now).await.unwrap();
-        let events = list(&mut conn, "a", "phone", "", now).await.unwrap();
-        assert_eq!(events.len(), 2);
-        let message = events
-            .iter()
-            .find(|event| event.recipient == "phone")
-            .unwrap();
-        acknowledge(&mut conn, "b", "phone", &message.id)
-            .await
-            .unwrap();
-        acknowledge(&mut conn, "a", "laptop", &message.id)
-            .await
-            .unwrap();
-        assert_eq!(
-            list(&mut conn, "a", "phone", "", now).await.unwrap().len(),
-            2
-        );
-        assert_eq!(
-            list(&mut conn, "a", "laptop", "", now).await.unwrap().len(),
-            1
-        );
-        assert_eq!(
-            list(&mut conn, "a", "phone", "", now + DAY)
+            list(&mut conn, "owner", "phone", "", now)
                 .await
                 .unwrap()
                 .len(),
             1
         );
-        acknowledge(&mut conn, "a", "phone", &message.id)
+        assert!(
+            list(&mut conn, "other", "phone", "", now)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        append(&mut conn, "owner", "phone", "video", now)
+            .await
+            .unwrap();
+        let events = list(&mut conn, "owner", "phone", "", now).await.unwrap();
+        assert_eq!(events.len(), 2);
+        let message = events
+            .iter()
+            .find(|event| event.recipient == "phone")
+            .unwrap();
+        acknowledge(&mut conn, "other", "phone", &message.id)
+            .await
+            .unwrap();
+        acknowledge(&mut conn, "owner", "laptop", &message.id)
             .await
             .unwrap();
         assert_eq!(
-            list(&mut conn, "a", "phone", "", now).await.unwrap().len(),
+            list(&mut conn, "owner", "phone", "", now)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            list(&mut conn, "owner", "laptop", "", now)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            list(&mut conn, "owner", "phone", "", now + DAY)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        acknowledge(&mut conn, "owner", "phone", &message.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            list(&mut conn, "owner", "phone", "", now)
+                .await
+                .unwrap()
+                .len(),
             1
         );
         for offset in 1..105 {
-            append(&mut conn, "a", "", "activity", now + offset)
+            append(&mut conn, "owner", "", "activity", now + offset)
                 .await
                 .unwrap();
         }
         assert_eq!(
-            list(&mut conn, "a", "phone", "", now + 105)
+            list(&mut conn, "owner", "phone", "", now + 105)
                 .await
                 .unwrap()
                 .len(),
@@ -315,7 +305,7 @@ mod tests {
             events.len() + 20
         );
         assert!(
-            list(&mut conn, "a", "phone", "", now + 31 * DAY)
+            list(&mut conn, "owner", "phone", "", now + 31 * DAY)
                 .await
                 .unwrap()
                 .is_empty()
@@ -324,7 +314,7 @@ mod tests {
         for index in 0..100 {
             append(
                 &mut conn,
-                "a",
+                "owner",
                 &format!("device-{index}"),
                 "video",
                 now + 106,
@@ -333,12 +323,12 @@ mod tests {
             .unwrap();
         }
         assert!(
-            append(&mut conn, "a", "one-more-device", "video", now + 106)
+            append(&mut conn, "owner", "one-more-device", "video", now + 106)
                 .await
                 .is_err()
         );
         assert_eq!(
-            list(&mut conn, "a", "device-0", "", now + 106)
+            list(&mut conn, "owner", "device-0", "", now + 106)
                 .await
                 .unwrap()
                 .len(),
@@ -349,7 +339,7 @@ mod tests {
             .transaction(async |conn| {
                 save(
                     conn,
-                    "b",
+                    "other",
                     "settings",
                     0,
                     "settings",
@@ -363,13 +353,13 @@ mod tests {
             .await;
         assert!(result.is_err());
         assert!(
-            list(&mut conn, "b", "phone", "", now)
+            list(&mut conn, "other", "phone", "", now)
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            crate::database::encrypted_sync::get_full(&mut conn, "b", "settings")
+            crate::database::encrypted_sync::get_full(&mut conn, "other", "settings")
                 .await
                 .unwrap()
                 .is_none()
@@ -381,6 +371,7 @@ mod tests {
     /// columns after `payload`. Every write with activity and every change
     /// poll must not walk those chains: on a slow disk that held the write
     /// lock for seconds per request.
+    #[cfg(feature = "sqlite")]
     #[actix_rt::test]
     async fn writes_and_polls_do_not_read_stored_event_payloads() {
         use crate::database::encrypted_sync;
@@ -388,13 +379,10 @@ mod tests {
         use diesel_async::SimpleAsyncConnection;
 
         let (database, mut conn) = crate::database::TestFileDatabase::new().await;
-        conn.batch_execute("INSERT INTO account (id, name_hash) VALUES ('a', 'a');")
-            .await
-            .unwrap();
         encrypted_sync::create(
             &mut conn,
             &EncryptedSync {
-                account_id: "a".to_owned(),
+                account_id: "owner".to_owned(),
                 collection: "watchStats".to_owned(),
                 revision: 1,
                 payload: "stats".to_owned(),
@@ -408,11 +396,11 @@ mod tests {
         // none of them and only reads their stored length.
         let stored = MAX_ACTIVITY_BYTES / padded.len();
         for index in 0..stored as i64 {
-            append(&mut conn, "a", "", &padded, now - 1000 + index)
+            append(&mut conn, "owner", "", &padded, now - 1000 + index)
                 .await
                 .unwrap();
         }
-        let newest = list(&mut conn, "a", "phone", "", now).await.unwrap()[0]
+        let newest = list(&mut conn, "owner", "phone", "", now).await.unwrap()[0]
             .id
             .clone();
         conn.batch_execute("PRAGMA wal_checkpoint(TRUNCATE);")
@@ -435,11 +423,14 @@ mod tests {
 
         let mut conn = database.connect_without_waiting().await;
         assert_eq!(
-            event_ids(&mut conn, "a", "phone", now).await.unwrap().len(),
+            event_ids(&mut conn, "owner", "phone", now)
+                .await
+                .unwrap()
+                .len(),
             stored
         );
         assert!(
-            list(&mut conn, "a", "phone", &newest, now)
+            list(&mut conn, "owner", "phone", &newest, now)
                 .await
                 .unwrap()
                 .is_empty()
@@ -447,11 +438,11 @@ mod tests {
         assert_eq!(
             encrypted_sync::save(
                 &mut conn,
-                "a",
+                "owner",
                 "watchStats",
                 1,
                 "new stats",
-                usize::MAX,
+                i64::MAX,
                 Some(("activity", now)),
                 None,
             )
@@ -459,7 +450,9 @@ mod tests {
             .unwrap(),
             SaveResult::Saved
         );
-        let events = list(&mut conn, "a", "phone", &newest, now).await.unwrap();
+        let events = list(&mut conn, "owner", "phone", &newest, now)
+            .await
+            .unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].payload, "activity");
     }

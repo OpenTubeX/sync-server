@@ -14,7 +14,6 @@ pub struct RssChannel {
 #[derive(Debug, Default, Clone, Deserialize)]
 pub(crate) struct RssChannelAuthor {
     pub(crate) name: String,
-    #[serde(default)]
     pub(crate) uri: Option<String>,
 }
 

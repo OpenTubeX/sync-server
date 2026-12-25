@@ -78,6 +78,7 @@ mod tests {
                 assert_eq!(json["status"], "ok");
                 assert_eq!(json["capabilities"]["encrypted_sync"], 1);
                 assert_eq!(json["capabilities"]["external_media_positions"], 1);
+                assert_eq!(json["capabilities"]["seen_posts"], 1);
                 assert_eq!(json["capabilities"]["seen_rss_items"], 1);
                 assert_eq!(json["capabilities"]["notification_dismissals"], 1);
                 assert_eq!(json["capabilities"]["search_history"], 1);

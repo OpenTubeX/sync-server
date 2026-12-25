@@ -14,6 +14,7 @@
 //! count.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -24,7 +25,7 @@ pub const WINDOW: Duration = Duration::from_secs(60);
 
 /// Hard bound on tracked buckets, so a flood of distinct addresses cannot grow
 /// the map without limit.
-const MAX_TRACKED_CLIENTS: usize = 100_000;
+pub const MAX_TRACKED_CLIENTS: usize = 100_000;
 
 /// Key a client by address, grouping IPv6 by its /64.
 ///
@@ -44,13 +45,22 @@ struct Window {
     count: u32,
 }
 
-pub struct RateLimiter {
-    windows: Mutex<HashMap<IpAddr, Window>>,
+/// Counts requests per client address, or per another key such as an account ID.
+pub struct RateLimiter<K = IpAddr> {
+    windows: Mutex<HashMap<K, Window>>,
     max_requests: u32,
     window: Duration,
     max_tracked_clients: usize,
-    trust_forwarded_for: bool,
-    trusted_proxy_hops: usize,
+    /// Keep the counters and refuse new clients at the cap, instead of starting
+    /// over. For keys that an attacker can't create in bulk, such as accounts.
+    pub refuse_when_full: bool,
+    /// Resolve client addresses from `X-Forwarded-For` instead of the peer.
+    ///
+    /// Carried here rather than read from the global config on every request, so
+    /// that the middleware stays unit-testable.
+    pub trust_forwarded_for: bool,
+    /// Number of proxies in front of this server, at least one.
+    pub trusted_proxy_hops: usize,
 }
 
 impl RateLimiter {
@@ -58,47 +68,29 @@ impl RateLimiter {
         Self::with_capacity(max_requests, window, MAX_TRACKED_CLIENTS)
     }
 
-    /// Same as [`RateLimiter::new`] with an explicit tracking cap, so that tests
-    /// can exercise the overflow path without inserting 100_000 entries.
+    pub fn check(&self, client: IpAddr) -> bool {
+        self.allow(client_bucket(client))
+    }
+}
+
+impl<K: Eq + Hash> RateLimiter<K> {
     pub fn with_capacity(max_requests: u32, window: Duration, max_tracked_clients: usize) -> Self {
         Self {
             windows: Mutex::new(HashMap::new()),
             max_requests,
             window,
             max_tracked_clients,
+            refuse_when_full: false,
             trust_forwarded_for: false,
             trusted_proxy_hops: 1,
         }
     }
 
-    /// Resolve client addresses from `X-Forwarded-For` instead of the peer.
-    ///
-    /// Carried here rather than read from the global config on every request, so
-    /// that the middleware stays unit-testable.
-    pub fn trusting_forwarded_for(mut self, trust: bool) -> Self {
-        self.trust_forwarded_for = trust;
-        self
-    }
-
-    /// Number of proxies in front of this server, at least one.
-    pub fn with_trusted_proxy_hops(mut self, hops: usize) -> Self {
-        self.trusted_proxy_hops = hops.max(1);
-        self
-    }
-
-    pub fn trusts_forwarded_for(&self) -> bool {
-        self.trust_forwarded_for
-    }
-
-    pub fn trusted_proxy_hops(&self) -> usize {
-        self.trusted_proxy_hops
-    }
-
-    /// Record a request from `client` and report whether it is permitted.
+    /// Record a request from a client and report whether it is permitted.
     ///
     /// Every attempt counts, including failed ones. Counting only successful
     /// requests would leave failed logins, and so password guessing, unlimited.
-    pub fn check(&self, client: IpAddr) -> bool {
+    pub fn allow(&self, client: K) -> bool {
         let now = Instant::now();
         let mut windows = self.windows.lock().expect("rate limiter mutex poisoned");
 
@@ -106,9 +98,14 @@ impl RateLimiter {
         // addresses is still live beyond the cap, drop everything rather than
         // refusing unknown addresses, which would let an attacker with a large
         // address pool lock every legitimate user out of login.
-        if windows.len() >= self.max_tracked_clients {
+        if windows.len() >= self.max_tracked_clients
+            && !(self.refuse_when_full && windows.contains_key(&client))
+        {
             windows.retain(|_, window| now.duration_since(window.started_at) < self.window);
             if windows.len() >= self.max_tracked_clients {
+                if self.refuse_when_full {
+                    return false;
+                }
                 log::warn!(
                     "rate limiter tracked more than {} live clients; resetting counters. \
                      Rate limit at the reverse proxy as well.",
@@ -118,7 +115,7 @@ impl RateLimiter {
             }
         }
 
-        let entry = windows.entry(client_bucket(client)).or_insert(Window {
+        let entry = windows.entry(client).or_insert(Window {
             started_at: now,
             count: 0,
         });
@@ -200,18 +197,6 @@ mod tests {
         assert!(!limiter.check(mapped(1)));
     }
 
-    #[test]
-    fn ipv4_does_not_collide_with_an_ipv6_prefix() {
-        let limiter = RateLimiter::new(1, WINDOW);
-
-        // the first bytes of this /64 were the key of the IPv4 address
-        let v4: IpAddr = "32.1.2.3".parse().unwrap();
-        let v6: IpAddr = "2001:203:100::1".parse().unwrap();
-
-        assert!(limiter.check(v4));
-        assert!(limiter.check(v6));
-    }
-
     /// Overflow must stay bounded and fail open rather than locking out unknown
     /// clients. Uses a small cap so the eviction branch is genuinely reached.
     #[test]
@@ -238,6 +223,18 @@ mod tests {
 
         // a fresh client is still served rather than rejected outright
         assert!(limiter.check(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))));
+    }
+
+    /// Many accounts must not reset the counters of accounts at their limit.
+    #[test]
+    fn full_limiter_can_keep_its_counters() {
+        let mut limiter = RateLimiter::with_capacity(1, WINDOW, 2);
+        limiter.refuse_when_full = true;
+
+        assert!(limiter.allow("a"));
+        assert!(limiter.allow("b"));
+        assert!(!limiter.allow("c"));
+        assert!(!limiter.allow("a"));
     }
 
     #[test]

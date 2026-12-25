@@ -1,7 +1,7 @@
 use diesel::prelude::*;
 use diesel_async::{AsyncConnection, RunQueryDsl};
 
-use crate::database::DbError;
+use crate::database::{DbError, quota::lock_account_generation};
 use crate::models::AccountSession;
 use crate::schema::account_session::dsl::{
     account_id, account_session, encrypted_device_info, expires_at, generation, id, last_active_at,
@@ -143,15 +143,7 @@ pub async fn revoke(
 ) -> Result<bool, DbError> {
     conn.transaction(async |conn| {
         // Device request sends take this same lock before validating recipients.
-        let locked = diesel::update(
-            schema::account::table
-                .find(owner_id)
-                .filter(schema::account::session_generation.eq(current_generation)),
-        )
-        .set(schema::account::id.eq(owner_id))
-        .execute(conn)
-        .await?;
-        if locked != 1 {
+        if !lock_account_generation(conn, owner_id, current_generation).await? {
             return Ok(false);
         }
         diesel::update(
@@ -222,55 +214,27 @@ pub async fn delete_expired(conn: &mut DbConnection, now: i64) -> Result<usize, 
         .await
 }
 
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(test)]
 mod tests {
-    use diesel::connection::SimpleConnection;
-    use diesel_async::{AsyncConnection, SimpleAsyncConnection};
-    use diesel_migrations::MigrationHarness;
-
     use super::{
         change_password_and_revoke_others, create, find_active, get_or_create, list_active, revoke,
         touch, update_encrypted_info,
     };
     use crate::database::account::find_account_by_id;
     use crate::models::AccountSession;
-    use crate::{DbConnection, MIGRATIONS};
-
-    async fn connection() -> DbConnection {
-        let mut conn = DbConnection::establish(":memory:").await.unwrap();
-        conn.spawn_blocking(|conn| {
-            conn.run_pending_migrations(MIGRATIONS).unwrap();
-            conn.batch_execute(
-                "PRAGMA foreign_keys = ON; \
-                 INSERT INTO account (id, name_hash, password_hash, oidc_sub) \
-                 VALUES ('account-a', 'hash-a', 'old-password', NULL);",
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-        conn
-    }
+    use crate::test_support::connection;
 
     fn session(id: &str, last_active_at: i64, expires_at: i64) -> AccountSession {
         AccountSession {
-            id: id.to_owned(),
-            account_id: "account-a".to_owned(),
-            device_id: format!("device-{id}"),
-            encrypted_device_info: None,
-            created_at: 100,
             last_active_at,
             expires_at,
-            revoked_at: None,
-            legacy: false,
-            generation: 0,
-            pending_pairing: false,
+            ..crate::test_support::session(id, 100)
         }
     }
 
     #[actix_rt::test]
     async fn active_sessions_can_be_listed_updated_touched_and_revoked() {
-        let mut conn = connection().await;
+        let mut conn = connection("").await;
         create(&mut conn, &session("current", 100, 500_000))
             .await
             .unwrap();
@@ -279,33 +243,30 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            list_active(&mut conn, "account-a", 0, 500)
-                .await
-                .unwrap()
-                .len(),
+            list_active(&mut conn, "owner", 0, 500).await.unwrap().len(),
             1
         );
         assert!(
-            update_encrypted_info(&mut conn, "account-a", "current", 0, "ciphertext", 500)
+            update_encrypted_info(&mut conn, "owner", "current", 0, "ciphertext", 500)
                 .await
                 .unwrap()
         );
         assert!(!touch(&mut conn, "current", 0, 100, 500).await.unwrap());
         assert!(touch(&mut conn, "current", 0, 100, 400_000).await.unwrap());
 
-        let active = find_active(&mut conn, "account-a", "current", 0, 500)
+        let active = find_active(&mut conn, "owner", "current", 0, 500)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(active.encrypted_device_info.as_deref(), Some("ciphertext"));
         assert_eq!(active.last_active_at, 400_000);
         assert!(
-            revoke(&mut conn, "account-a", "current", 0, 450_000)
+            revoke(&mut conn, "owner", "current", 0, 450_000)
                 .await
                 .unwrap()
         );
         assert!(
-            find_active(&mut conn, "account-a", "current", 0, 500)
+            find_active(&mut conn, "owner", "current", 0, 500)
                 .await
                 .unwrap()
                 .is_none()
@@ -316,16 +277,12 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "sqlite")]
     #[actix_rt::test]
     async fn listing_sessions_does_not_wait_for_the_write_lock() {
+        use diesel_async::SimpleAsyncConnection;
+
         let (database, mut writer) = crate::database::TestFileDatabase::new().await;
-        writer
-            .batch_execute(
-                "INSERT INTO account (id, name_hash, password_hash, oidc_sub) \
-                 VALUES ('account-a', 'hash-a', 'password', NULL);",
-            )
-            .await
-            .unwrap();
         create(&mut writer, &session("current", 100, 500_000))
             .await
             .unwrap();
@@ -335,16 +292,16 @@ mod tests {
         writer.batch_execute("BEGIN IMMEDIATE;").await.unwrap();
 
         let mut reader = database.connect_without_waiting().await;
-        let sessions = list_active(&mut reader, "account-a", 0, 1_000)
-            .await
-            .unwrap();
+        let sessions = list_active(&mut reader, "owner", 0, 1_000).await.unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, "current");
     }
 
     #[actix_rt::test]
     async fn password_change_rotates_the_requesting_session() {
-        let mut conn = connection().await;
+        let mut conn =
+            connection("UPDATE account SET password_hash = 'old-password' WHERE id = 'owner';")
+                .await;
         create(&mut conn, &session("current", 100, 2_000))
             .await
             .unwrap();
@@ -357,7 +314,7 @@ mod tests {
         assert!(
             change_password_and_revoke_others(
                 &mut conn,
-                "account-a",
+                "owner",
                 &replacement,
                 "old-password",
                 "new-password",
@@ -367,21 +324,21 @@ mod tests {
             .unwrap()
         );
 
-        let account = find_account_by_id(&mut conn, "account-a")
+        let account = find_account_by_id(&mut conn, "owner")
             .await
             .unwrap()
             .unwrap();
         assert_eq!(account.password_hash.as_deref(), Some("new-password"));
         assert!(!account.legacy_tokens_enabled);
         assert_eq!(account.session_generation, 1);
-        let sessions = list_active(&mut conn, "account-a", 1, 500).await.unwrap();
+        let sessions = list_active(&mut conn, "owner", 1, 500).await.unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, "replacement");
 
         let late_login = session("late-login", 500, 2_000);
         create(&mut conn, &late_login).await.unwrap();
         assert!(
-            find_active(&mut conn, "account-a", "late-login", 1, 500)
+            find_active(&mut conn, "owner", "late-login", 1, 500)
                 .await
                 .unwrap()
                 .is_none()
@@ -389,7 +346,7 @@ mod tests {
         assert!(
             !change_password_and_revoke_others(
                 &mut conn,
-                "account-a",
+                "owner",
                 &replacement,
                 "old-password",
                 "racing-password",

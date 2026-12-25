@@ -39,7 +39,6 @@ pub struct OidcConfig {
     #[serde(default, deserialize_with = "string_list")]
     pub allowed_redirect_urls: Vec<String>,
     /// Provider name that clients show on their login button, e.g. `Authelia`.
-    #[serde(default)]
     pub display_name: Option<String>,
 }
 
@@ -72,7 +71,6 @@ pub struct Config {
     /// `secret_key` so that the token signing secret can be rotated without
     /// making every existing account unreachable. Falls back to `secret_key`
     /// for deployments created before the two were split.
-    #[serde(default)]
     username_secret: Option<String>,
     /// Whether to derive the rate limiting and access logging client address from
     /// `X-Forwarded-For` instead of the immediate peer.
@@ -99,11 +97,8 @@ pub struct Config {
     /// TCP port the HTTP server listens on, on all interfaces.
     #[serde(default = "default_port")]
     pub port: u16,
-    #[serde(default)]
     pub privacy_policy_url: Option<String>,
-    #[serde(default)]
     pub migration_approval: Option<String>,
-    #[serde(default)]
     pub oidc: Option<OidcConfig>,
 }
 
@@ -183,16 +178,11 @@ impl Config {
     /// A blank value counts as unset, so that an empty `username_secret=` in an
     /// env file or a commented-out sample config falls back to `secret_key`
     /// rather than failing validation.
-    fn dedicated_username_secret(&self) -> Option<&str> {
+    pub fn dedicated_username_secret(&self) -> Option<&str> {
         self.username_secret
             .as_deref()
             .map(str::trim)
             .filter(|secret| !secret.is_empty())
-    }
-
-    /// Whether the account name secret is pinned independently of `secret_key`.
-    pub fn has_dedicated_username_secret(&self) -> bool {
-        self.dedicated_username_secret().is_some()
     }
 }
 
@@ -317,7 +307,7 @@ mod tests {
     fn username_secret_falls_back_to_secret_key() {
         let config = config_with(STRONG, None);
         assert_eq!(config.username_secret(), STRONG);
-        assert!(!config.has_dedicated_username_secret());
+        assert!(config.dedicated_username_secret().is_none());
     }
 
     /// A blank value must fall back rather than fail validation, so that an
@@ -327,7 +317,7 @@ mod tests {
         for blank in ["", "   "] {
             let config = config_with(STRONG, Some(blank));
             assert_eq!(config.username_secret(), STRONG);
-            assert!(!config.has_dedicated_username_secret());
+            assert!(config.dedicated_username_secret().is_none());
             assert!(config.validate().is_ok());
         }
     }
@@ -337,7 +327,7 @@ mod tests {
         let other = "0d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e4d3c2b1a0f9e8d7c6b5a4f3e2d1c";
         let config = config_with(STRONG, Some(other));
         assert_eq!(config.username_secret(), other);
-        assert!(config.has_dedicated_username_secret());
+        assert!(config.dedicated_username_secret().is_some());
         assert!(config.validate().is_ok());
 
         assert!(config_with(STRONG, Some("changeme")).validate().is_err());

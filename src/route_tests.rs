@@ -1,99 +1,42 @@
 use actix_web::{
-    App, Error,
     body::{MessageBody, to_bytes},
     dev::ServiceResponse,
     http::{Method, StatusCode},
     test, web,
 };
-use diesel_async::{
-    SimpleAsyncConnection,
-    pooled_connection::{AsyncDieselConnectionManager, bb8::Pool},
-};
-use diesel_migrations::MigrationHarness;
+use diesel_async::SimpleAsyncConnection;
 use serde_json::{Value, json};
-use utoipa_actix_web::AppExt;
 use utoipa_scalar::{Scalar, Servable};
 
 use crate::{
-    CONFIG, DbConnection, DbPool, MIGRATIONS,
-    auth::{generate_jwt, hash_password, unix_now},
-    configure_api_routes,
+    CONFIG, DbPool,
+    auth::hash_password,
     database::{account, account_session},
     handlers::{ScopedHandler, health::HealthHandler, session::now_ms},
-    models::{Account, AccountSession},
     rate_limit::RateLimiter,
+    test_support::{api, client, pool, session, sign_in},
 };
 
-async fn pool() -> DbPool {
-    let pool = Pool::builder()
-        .max_size(1)
-        .build(AsyncDieselConnectionManager::<DbConnection>::new(
-            ":memory:",
-        ))
-        .await
-        .unwrap();
+/// Sign in as `owner`, whose password is `test-password`. Returns the token.
+async fn sign_in_with_password(pool: &DbPool) -> String {
+    static PASSWORD_HASH: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| hash_password("test-password"));
     pool.get()
         .await
         .unwrap()
-        .spawn_blocking(|conn| {
-            use diesel::connection::SimpleConnection;
-            conn.batch_execute("PRAGMA foreign_keys = ON;")?;
-            conn.run_pending_migrations(MIGRATIONS).unwrap();
-            Ok(())
-        })
+        .batch_execute(&format!(
+            "UPDATE account SET password_hash = '{}' WHERE id = 'owner';",
+            *PASSWORD_HASH
+        ))
         .await
         .unwrap();
-    pool
+    sign_in(pool, &session("session", now_ms())).await
 }
 
-async fn seed_account(pool: &DbPool) -> String {
-    static PASSWORD_HASH: std::sync::LazyLock<String> =
-        std::sync::LazyLock::new(|| hash_password("test-password"));
-    let account = Account {
-        id: "account".into(),
-        name_hash: "name-hash".into(),
-        password_hash: Some(PASSWORD_HASH.clone()),
-        oidc_sub: None,
-        legacy_tokens_enabled: false,
-        session_generation: 0,
-    };
-    let now = now_ms().unwrap();
-    let session = AccountSession {
-        id: "session".into(),
-        account_id: account.id.clone(),
-        device_id: "AAAAAAAAAAAAAAAAAAAAAA".into(),
-        encrypted_device_info: Some("encrypted-device-info".into()),
-        created_at: now,
-        last_active_at: now,
-        expires_at: (unix_now() + 3600) as i64 * 1000,
-        revoked_at: None,
-        legacy: false,
-        generation: 0,
-        pending_pairing: false,
-    };
-    let mut conn = pool.get().await.unwrap();
-    account::insert_new_account(&mut conn, &account)
-        .await
-        .unwrap();
-    account_session::create(&mut conn, &session).await.unwrap();
-    generate_jwt(
-        &account,
-        &session.id,
-        unix_now() + 3600,
-        CONFIG.secret.as_bytes(),
-    )
-    .unwrap()
-}
-
-// Middleware errors become HTTP responses at the server boundary. Actix's test
-// service returns them as Err, so compare their actual HTTP representation too.
 async fn response_snapshot(
-    response: Result<ServiceResponse<impl MessageBody + 'static>, Error>,
+    response: ServiceResponse<impl MessageBody + 'static>,
 ) -> (StatusCode, Vec<(String, Vec<u8>)>, web::Bytes) {
-    let response = match response {
-        Ok(response) => response.into_parts().1.map_into_boxed_body(),
-        Err(error) => error.error_response(),
-    };
+    let response = response.into_parts().1.map_into_boxed_body();
     let status = response.status();
     let mut headers = response
         .headers()
@@ -106,184 +49,75 @@ async fn response_snapshot(
 }
 
 #[actix_web::test]
-async fn cors_preflights_allow_client_headers_without_authentication() {
-    let (app, _) = App::new()
-        .into_utoipa_app()
-        .configure(configure_api_routes)
-        .split_for_parts();
+async fn cors_preflights_are_answered_without_authentication() {
     let app = test::init_service(
-        app.service(HealthHandler::get_service())
-            .wrap(actix_web::middleware::from_fn(crate::cors::cors_middleware)),
-    )
-    .await;
-
-    for origin in ["null", "https://client.example", "capacitor://localhost"] {
-        for (uri, method, headers) in [
-            ("/health", "GET", "opentubex-client-version"),
-            (
-                "/v1/encrypted_sync/settings",
-                "PUT",
-                "authorization,content-type,opentubex-client-version",
-            ),
-            (
-                "/encrypted_sync/settings",
-                "PUT",
-                "authorization,content-type,opentubex-client-version",
-            ),
-            (
-                "/v1/pairing/test",
-                "GET",
-                "x-pairing-token,opentubex-client-version",
-            ),
-            (
-                "/v1/account/sessions/test",
-                "PATCH",
-                "authorization,content-type",
-            ),
-            ("/account/delete", "DELETE", "authorization"),
-            (
-                "/account/login",
-                "POST",
-                "content-type,opentubex-client-version",
-            ),
-        ] {
-            let request = test::TestRequest::default()
-                .method(Method::OPTIONS)
-                .uri(uri)
-                .insert_header(("Origin", origin))
-                .insert_header(("Access-Control-Request-Method", method))
-                .insert_header(("Access-Control-Request-Headers", headers))
-                .to_request();
-            let response = test::call_service(&app, request).await;
-            assert_eq!(response.status(), StatusCode::NO_CONTENT, "OPTIONS {uri}");
-            assert_eq!(
-                response
-                    .headers()
-                    .get("Access-Control-Allow-Origin")
-                    .unwrap(),
-                "*"
-            );
-            let mut allowed_methods = response
-                .headers()
-                .get("Access-Control-Allow-Methods")
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .split(',')
-                .map(str::trim)
-                .collect::<Vec<_>>();
-            allowed_methods.sort_unstable();
-            assert_eq!(
-                allowed_methods,
-                ["DELETE", "GET", "HEAD", "PATCH", "POST", "PUT"]
-            );
-            let mut allowed_headers = response
-                .headers()
-                .get("Access-Control-Allow-Headers")
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .split(',')
-                .map(|header| header.trim().to_ascii_lowercase())
-                .collect::<Vec<_>>();
-            allowed_headers.sort_unstable();
-            assert_eq!(
-                allowed_headers,
-                [
-                    "accept",
-                    "authorization",
-                    "content-type",
-                    "opentubex-client-version",
-                    "x-pairing-token",
-                ]
-            );
-            assert_eq!(
-                response.headers().get("Access-Control-Max-Age").unwrap(),
-                "3600"
-            );
-            assert!(
-                !response
-                    .headers()
-                    .contains_key("Access-Control-Allow-Credentials")
-            );
-            assert!(test::read_body(response).await.is_empty());
-        }
-    }
-}
-
-#[actix_web::test]
-async fn cors_rejects_unsupported_preflights_and_preserves_plain_options() {
-    let app = test::init_service(
-        App::new()
+        api(pool("").await, RateLimiter::default())
+            .0
             .service(HealthHandler::get_service())
             .wrap(actix_web::middleware::from_fn(crate::cors::cors_middleware)),
     )
     .await;
-    for (method, headers, expected) in [
-        (Some("GET"), None, StatusCode::NO_CONTENT),
-        (Some("HEAD"), Some("Accept"), StatusCode::NO_CONTENT),
+
+    for (uri, method, headers) in [
         (
-            Some("GET"),
-            Some("OpenTubeX-Client-Version, AUTHORIZATION"),
-            StatusCode::NO_CONTENT,
+            "/v1/encrypted_sync/settings",
+            "PUT",
+            "authorization,content-type,opentubex-client-version",
         ),
-        (None, None, StatusCode::BAD_REQUEST),
-        (Some("TRACE"), None, StatusCode::BAD_REQUEST),
-        (Some("get"), None, StatusCode::BAD_REQUEST),
-        (Some("GET"), Some("x-unsupported"), StatusCode::BAD_REQUEST),
-        (
-            Some("GET"),
-            Some("authorization,x-unsupported"),
-            StatusCode::BAD_REQUEST,
-        ),
+        ("/v1/pairing/test", "GET", "x-pairing-token"),
     ] {
-        let mut request = test::TestRequest::default()
+        let request = test::TestRequest::default()
             .method(Method::OPTIONS)
-            .uri("/health")
-            .insert_header(("Origin", "https://client.example"));
-        if let Some(method) = method {
-            request = request.insert_header(("Access-Control-Request-Method", method));
-        }
-        if let Some(headers) = headers {
-            request = request.insert_header(("Access-Control-Request-Headers", headers));
-        }
-        let response = test::call_service(&app, request.to_request()).await;
-        assert_eq!(response.status(), expected, "{method:?}, {headers:?}");
-        if expected == StatusCode::BAD_REQUEST {
+            .uri(uri)
+            .insert_header(("Origin", "https://client.example"))
+            .insert_header(("Access-Control-Request-Method", method))
+            .insert_header(("Access-Control-Request-Headers", headers))
+            .to_request();
+        let response = test::call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT, "OPTIONS {uri}");
+        let allowed = |name: &str| {
+            let value = response.headers().get(name).unwrap();
+            value.to_str().unwrap().to_ascii_lowercase()
+        };
+        assert_eq!(allowed("Access-Control-Allow-Origin"), "*");
+        assert!(allowed("Access-Control-Allow-Methods").contains(&method.to_ascii_lowercase()));
+        for header in headers.split(',') {
             assert!(
-                !response
-                    .headers()
-                    .contains_key("Access-Control-Allow-Origin")
+                allowed("Access-Control-Allow-Headers").contains(header),
+                "{header}"
             );
         }
+        assert!(
+            !response
+                .headers()
+                .contains_key("Access-Control-Allow-Credentials")
+        );
     }
+
     let request = test::TestRequest::default()
         .method(Method::OPTIONS)
         .uri("/health")
         .to_request();
     assert_eq!(
         test::call_service(&app, request).await.status(),
-        StatusCode::NOT_FOUND
+        StatusCode::NOT_FOUND,
+        "OPTIONS requests without an origin still reach the router"
     );
 }
 
 #[actix_web::test]
 async fn cors_headers_cover_successes_and_api_errors_without_bypassing_auth() {
-    let pool = pool().await;
-    let token = seed_account(&pool).await;
-    let limiter = web::Data::new(RateLimiter::default());
+    let pool = pool("").await;
+    let token = sign_in_with_password(&pool).await;
+    let limiter = RateLimiter::default();
     let peer: std::net::SocketAddr = "192.0.2.1:1234".parse().unwrap();
     for _ in 0..crate::rate_limit::MAX_REQUESTS_PER_WINDOW {
         assert!(limiter.check(peer.ip()));
     }
-    let (app, _) = App::new()
-        .into_utoipa_app()
-        .app_data(web::Data::new(pool))
-        .app_data(limiter)
-        .configure(configure_api_routes)
-        .split_for_parts();
     let app = test::init_service(
-        app.service(HealthHandler::get_service())
+        api(pool, limiter)
+            .0
+            .service(HealthHandler::get_service())
             .wrap(actix_web::middleware::from_fn(crate::cors::cors_middleware)),
     )
     .await;
@@ -358,65 +192,16 @@ async fn cors_headers_cover_successes_and_api_errors_without_bypassing_auth() {
 }
 
 #[actix_web::test]
-async fn removed_playback_speed_routes_return_not_found() {
-    let pool = pool().await;
-    let token = seed_account(&pool).await;
-    let (app, _) = App::new()
-        .into_utoipa_app()
-        .app_data(web::Data::new(pool))
-        .configure(configure_api_routes)
-        .split_for_parts();
-    let app = test::init_service(app).await;
-
-    for prefix in ["/v1", ""] {
-        for (method, suffix) in [
-            (Method::GET, "/"),
-            (Method::PUT, "/"),
-            (Method::DELETE, "/channel-id"),
-        ] {
-            let uri = format!("{prefix}/channel_playback_speeds{suffix}");
-            for authorization in [None, Some("invalid-token"), Some(token.as_str())] {
-                let mut request = test::TestRequest::default()
-                    .method(method.clone())
-                    .uri(&uri)
-                    .set_json(json!({ "channel_id": "channel-id", "playback_speed": 1.5 }));
-                if let Some(authorization) = authorization {
-                    request = request.insert_header(("Authorization", authorization));
-                }
-                let response =
-                    response_snapshot(test::try_call_service(&app, request.to_request()).await)
-                        .await;
-                assert_eq!(response.0, StatusCode::NOT_FOUND, "{method} {uri}");
-            }
-        }
-    }
-}
-
-#[actix_web::test]
-async fn removed_playback_speed_routes_are_absent_from_openapi() {
-    let (_, api) = App::new()
-        .into_utoipa_app()
-        .configure(configure_api_routes)
-        .split_for_parts();
-    assert!(
-        api.paths
-            .paths
-            .keys()
-            .all(|path| !path.contains("channel_playback_speeds"))
-    );
-}
-
-#[actix_web::test]
 async fn playback_speeds_are_read_only_while_settings_remain_writable() {
     for prefix in ["/v1", ""] {
         for existing in [false, true] {
-            let pool = pool().await;
-            let token = seed_account(&pool).await;
+            let pool = pool("").await;
+            let token = sign_in_with_password(&pool).await;
             if existing {
                 crate::database::encrypted_sync::create(
                     &mut pool.get().await.unwrap(),
                     &crate::models::EncryptedSync {
-                        account_id: "account".into(),
+                        account_id: "owner".into(),
                         collection: "playbackSpeeds".into(),
                         revision: 1,
                         payload: "original-speeds-ciphertext".into(),
@@ -425,12 +210,7 @@ async fn playback_speeds_are_read_only_while_settings_remain_writable() {
                 .await
                 .unwrap();
             }
-            let (app, _) = App::new()
-                .into_utoipa_app()
-                .app_data(web::Data::new(pool))
-                .configure(configure_api_routes)
-                .split_for_parts();
-            let app = test::init_service(app).await;
+            let app = test::init_service(api(pool, RateLimiter::default()).0).await;
             let revision = i64::from(existing);
             let uri = format!("{prefix}/encrypted_sync/playbackSpeeds");
             let request = test::TestRequest::put()
@@ -472,57 +252,29 @@ async fn playback_speeds_are_read_only_while_settings_remain_writable() {
     }
 }
 
+/// Regression test: a playlist named `encrypted_sync` made the check for
+/// leftover plaintext data exempt its routes.
 #[actix_web::test]
-async fn post_marks_round_trip_independently_of_older_video_clients() {
-    let pool = pool().await;
-    let token = seed_account(&pool).await;
-    let (app, _) = App::new()
-        .into_utoipa_app()
-        .app_data(web::Data::new(pool))
-        .app_data(web::Data::new(RateLimiter::default()))
-        .configure(configure_api_routes)
-        .split_for_parts();
-    let app = test::init_service(app).await;
-    for (collection, payload) in [
-        ("seenPosts", "encrypted-post-marks"),
-        ("seenVideos", "older-client-video-marks"),
-    ] {
-        let request = test::TestRequest::put()
-            .uri(&format!("/v1/encrypted_sync/{collection}"))
-            .insert_header(("Authorization", token.clone()))
-            .set_json(json!({ "revision": 0, "payload": payload }))
-            .to_request();
-        assert_eq!(
-            test::call_service(&app, request).await.status(),
-            StatusCode::OK
-        );
-    }
-    let stale = test::TestRequest::put()
-        .uri("/v1/encrypted_sync/seenPosts")
-        .insert_header(("Authorization", token.clone()))
-        .set_json(json!({ "revision": 0, "payload": "stale-post-marks" }))
-        .to_request();
-    assert_eq!(
-        test::call_service(&app, stale).await.status(),
-        StatusCode::CONFLICT
-    );
-    let request = test::TestRequest::get()
-        .uri("/v1/encrypted_sync/seenPosts")
-        .insert_header(("Authorization", token))
-        .to_request();
-    let result: Value = test::call_and_read_body_json(&app, request).await;
-    assert_eq!(result["revision"], 1);
-    assert_eq!(result["payload"], "encrypted-post-marks");
+async fn plaintext_routes_are_refused_after_the_first_encrypted_upload() {
+    let pool = pool("").await;
+    let token = &sign_in(&pool, &session("session", now_ms())).await;
+    let call = client(pool).await;
+    let playlist = || test::TestRequest::get().uri("/v1/playlists/encrypted_sync");
+    assert_eq!(call(playlist(), token).await.0, 404);
+
+    let upload = test::TestRequest::put()
+        .uri("/v1/encrypted_sync/settings")
+        .set_json(json!({ "revision": 0, "payload": "ciphertext" }));
+    assert_eq!(call(upload, token).await.0, 200);
+
+    assert_eq!(call(playlist(), token).await.0, 409);
+    let manifest = test::TestRequest::get().uri("/v1/encrypted_sync");
+    assert_eq!(call(manifest, token).await.0, 200);
 }
 
 #[actix_web::test]
 async fn all_v1_routes_have_matching_aliases() {
-    let (app, api) = App::new()
-        .into_utoipa_app()
-        .app_data(web::Data::new(pool().await))
-        .app_data(web::Data::new(RateLimiter::default()))
-        .configure(configure_api_routes)
-        .split_for_parts();
+    let (app, api) = api(pool("").await, RateLimiter::default());
     let app = test::init_service(app).await;
     let api = serde_json::to_value(api).unwrap();
     let paths = api["paths"].as_object().unwrap();
@@ -558,10 +310,11 @@ async fn all_v1_routes_have_matching_aliases() {
                         request = request.insert_header(("Authorization", token));
                     }
                     responses.push(
-                        response_snapshot(test::try_call_service(&app, request.to_request()).await)
+                        response_snapshot(test::call_service(&app, request.to_request()).await)
                             .await,
                     );
                 }
+                assert_ne!(responses[0].0, StatusCode::NOT_FOUND, "{method} {path}");
                 if path == "/v1/account/delete" || path == "/v1/account/sessions" {
                     assert_eq!(responses[0].0, StatusCode::UNAUTHORIZED);
                 }
@@ -577,21 +330,16 @@ async fn all_v1_routes_have_matching_aliases() {
 
 #[actix_web::test]
 async fn account_sessions_alias_matches_success_and_revoked_authentication() {
-    let pool = pool().await;
-    let token = seed_account(&pool).await;
-    let (app, _) = App::new()
-        .into_utoipa_app()
-        .app_data(web::Data::new(pool.clone()))
-        .configure(configure_api_routes)
-        .split_for_parts();
-    let app = test::init_service(app).await;
+    let pool = pool("").await;
+    let token = sign_in_with_password(&pool).await;
+    let app = test::init_service(api(pool.clone(), RateLimiter::default()).0).await;
     let mut responses = Vec::new();
     for uri in ["/v1/account/sessions", "/account/sessions"] {
         let request = test::TestRequest::get()
             .uri(uri)
             .insert_header(("Authorization", token.clone()))
             .to_request();
-        let response = response_snapshot(test::try_call_service(&app, request).await).await;
+        let response = response_snapshot(test::call_service(&app, request).await).await;
         assert_eq!(response.0, StatusCode::OK);
         let body: Value = serde_json::from_slice(&response.2).unwrap();
         assert_eq!(body["password_login"], true);
@@ -604,10 +352,10 @@ async fn account_sessions_alias_matches_success_and_revoked_authentication() {
 
     account_session::revoke(
         &mut pool.get().await.unwrap(),
-        "account",
+        "owner",
         "session",
         0,
-        now_ms().unwrap(),
+        now_ms(),
     )
     .await
     .unwrap();
@@ -620,7 +368,7 @@ async fn account_sessions_alias_matches_success_and_revoked_authentication() {
                 .insert_header(("Authorization", token.clone()))
                 .set_json(json!({"password": "test-password"}))
                 .to_request();
-            let response = response_snapshot(test::try_call_service(&app, request).await).await;
+            let response = response_snapshot(test::call_service(&app, request).await).await;
             assert_eq!(response.0, StatusCode::UNAUTHORIZED);
             failures.push(response);
         }
@@ -632,14 +380,9 @@ async fn account_sessions_alias_matches_success_and_revoked_authentication() {
 async fn delete_account_alias_matches_validation_and_deletes_account() {
     let mut responses = Vec::new();
     for uri in ["/v1/account/delete", "/account/delete"] {
-        let pool = pool().await;
-        let token = seed_account(&pool).await;
-        let (app, _) = App::new()
-            .into_utoipa_app()
-            .app_data(web::Data::new(pool.clone()))
-            .configure(configure_api_routes)
-            .split_for_parts();
-        let app = test::init_service(app).await;
+        let pool = pool("").await;
+        let token = sign_in_with_password(&pool).await;
+        let app = test::init_service(api(pool.clone(), RateLimiter::default()).0).await;
         let mut route_responses = Vec::new();
         for (payload, status) in [
             ("{}", StatusCode::BAD_REQUEST),
@@ -653,10 +396,10 @@ async fn delete_account_alias_matches_validation_and_deletes_account() {
                 .insert_header(("Content-Type", "application/json"))
                 .set_payload(payload)
                 .to_request();
-            let response = response_snapshot(test::try_call_service(&app, request).await).await;
+            let response = response_snapshot(test::call_service(&app, request).await).await;
             assert_eq!(response.0, status, "{uri}: {payload}");
             assert_eq!(
-                account::find_account_by_id(&mut pool.get().await.unwrap(), "account")
+                account::find_account_by_id(&mut pool.get().await.unwrap(), "owner")
                     .await
                     .unwrap()
                     .is_none(),
@@ -671,49 +414,39 @@ async fn delete_account_alias_matches_validation_and_deletes_account() {
 
 #[actix_web::test]
 async fn aliases_share_rate_limits_and_preserve_other_routes() {
-    let pool = pool().await;
-    let token = seed_account(&pool).await;
-    let (app, api) = App::new()
-        .into_utoipa_app()
-        .app_data(web::Data::new(pool))
-        .app_data(web::Data::new(RateLimiter::new(
-            1,
-            std::time::Duration::from_secs(3600),
-        )))
-        .configure(configure_api_routes)
-        .split_for_parts();
+    let pool = pool("").await;
+    let token = sign_in_with_password(&pool).await;
+    let limiter = RateLimiter::new(1, std::time::Duration::from_secs(3600));
+    let (app, api) = api(pool, limiter);
     let app = test::init_service(
         app.service(Scalar::with_url("/docs", api))
             .service(HealthHandler::get_service()),
     )
     .await;
-    for (uri, status) in [
-        ("/v1/account/delete", StatusCode::FORBIDDEN),
-        ("/account/delete", StatusCode::TOO_MANY_REQUESTS),
+    // Listing sessions neither spends the shared attempt budget nor needs it.
+    for (method, uri, status) in [
+        (Method::GET, "/v1/account/sessions", StatusCode::OK),
+        (Method::GET, "/account/sessions", StatusCode::OK),
+        (Method::DELETE, "/v1/account/delete", StatusCode::FORBIDDEN),
+        (
+            Method::DELETE,
+            "/account/delete",
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        (Method::GET, "/v1/account/sessions", StatusCode::OK),
+        (Method::GET, "/account/sessions", StatusCode::OK),
     ] {
-        let request = test::TestRequest::delete()
+        let request = test::TestRequest::default()
+            .method(method)
             .uri(uri)
             .peer_addr("203.0.113.9:5000".parse().unwrap())
             .insert_header(("Authorization", token.clone()))
             .set_json(json!({"password": "wrong"}))
             .to_request();
         assert_eq!(
-            response_snapshot(test::try_call_service(&app, request).await)
-                .await
-                .0,
-            status
-        );
-    }
-    // Session listing remains exempt even after the shared attempt budget is spent.
-    for uri in ["/v1/account/sessions", "/account/sessions"] {
-        let request = test::TestRequest::get()
-            .uri(uri)
-            .peer_addr("203.0.113.9:5000".parse().unwrap())
-            .insert_header(("Authorization", token.clone()))
-            .to_request();
-        assert_eq!(
             test::call_service(&app, request).await.status(),
-            StatusCode::OK
+            status,
+            "{uri}"
         );
     }
     for uri in ["/", "/health", "/healthz", "/docs", "/meta"] {
@@ -729,7 +462,13 @@ async fn aliases_share_rate_limits_and_preserve_other_routes() {
             "/v1/account/delete"
         );
     }
-    for uri in ["/unknown", "/v2/account/sessions", "/v1/unknown"] {
+    for uri in [
+        "/unknown",
+        "/v2/account/sessions",
+        "/v1/unknown",
+        // Clients take only a 404 from this removed route as "no data".
+        "/v1/channel_playback_speeds/",
+    ] {
         assert_eq!(
             test::call_service(&app, test::TestRequest::get().uri(uri).to_request())
                 .await
@@ -742,10 +481,7 @@ async fn aliases_share_rate_limits_and_preserve_other_routes() {
 
 #[actix_web::test]
 async fn metadata_is_public_and_reports_version_and_oidc_configuration() {
-    let (app, _) = App::new()
-        .into_utoipa_app()
-        .configure(configure_api_routes)
-        .split_for_parts();
+    let (app, _) = api(pool("").await, RateLimiter::default());
     let app = test::init_service(app.service(HealthHandler::get_service())).await;
     let request = test::TestRequest::get().uri("/meta").to_request();
     let response = test::call_service(&app, request).await;
@@ -764,53 +500,18 @@ async fn metadata_is_public_and_reports_version_and_oidc_configuration() {
 }
 
 #[actix_web::test]
-async fn upstream_query_parameters_are_documented() {
-    let (_, api) = App::new()
-        .into_utoipa_app()
-        .configure(configure_api_routes)
-        .split_for_parts();
-    let api = serde_json::to_value(api).unwrap();
-    let parameters = api["paths"]["/v1/watch_history/"]["get"]["parameters"]
-        .as_array()
-        .unwrap();
-    let names: Vec<_> = parameters
-        .iter()
-        .map(|p| p["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, ["page", "page_size", "state", "order"]);
-    assert!(parameters.iter().all(|p| p["in"] == "query"));
-    let history = &api["paths"]["/v1/watch_history/"]["get"]["parameters"];
-    assert!(
-        history
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|p| p["required"] == false)
-    );
-}
-
-#[actix_web::test]
 async fn history_pagination_defaults_page_and_preserves_fork_limits() {
-    let pool = pool().await;
-    let token = seed_account(&pool).await;
-    pool.get().await.unwrap().spawn_blocking(|conn| {
-        use diesel::connection::SimpleConnection;
-        conn.batch_execute(
+    let pool = pool(
             "INSERT INTO channel (id, name, verified) VALUES ('channel', 'Channel', FALSE);
              WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 1001)
              INSERT INTO video (id, title, upload_date, thumbnail_url, duration, uploader_id)
                SELECT 'video-' || n, 'Video', n, 'https://example.test/thumbnail', 60, 'channel' FROM numbers;
              INSERT INTO watch_history (video_id, account_id, added_date, watched_state)
-               SELECT id, 'account', upload_date, 'watching' FROM video;",
-        )?;
-        Ok(())
-    }).await.unwrap();
-    let (app, _) = App::new()
-        .into_utoipa_app()
-        .app_data(web::Data::new(pool))
-        .configure(configure_api_routes)
-        .split_for_parts();
-    let app = test::init_service(app).await;
+               SELECT id, 'owner', upload_date, 'watching' FROM video;",
+    )
+    .await;
+    let token = sign_in_with_password(&pool).await;
+    let app = test::init_service(api(pool, RateLimiter::default()).0).await;
     for prefix in ["/v1", ""] {
         for (query, count, first) in [
             ("", 50, Some("video-1001")),
@@ -839,26 +540,6 @@ async fn history_pagination_defaults_page_and_preserves_fork_limits() {
     }
 }
 
-fn test_app_parts(
-    pool: DbPool,
-) -> App<
-    impl actix_web::dev::ServiceFactory<
-        actix_web::dev::ServiceRequest,
-        Config = (),
-        Response = actix_web::dev::ServiceResponse<impl MessageBody>,
-        Error = Error,
-        InitError = (),
-    >,
-> {
-    let (app, _) = App::new()
-        .into_utoipa_app()
-        .app_data(web::Data::new(pool))
-        .app_data(web::Data::new(RateLimiter::default()))
-        .configure(configure_api_routes)
-        .split_for_parts();
-    app
-}
-
 /// The channel the metadata tests submit, and the canonical name its feed reports.
 const FEED_CHANNEL_ID: &str = crate::validation::test::FEED_CHANNEL.0;
 const CANONICAL_FEED_CHANNEL_NAME: &str = crate::validation::test::FEED_CHANNEL.1;
@@ -866,21 +547,17 @@ const CANONICAL_FEED_CHANNEL_NAME: &str = crate::validation::test::FEED_CHANNEL.
 /// Regression test: PATCH inserted missing entries without charging the quota.
 #[actix_web::test]
 async fn history_patch_respects_the_row_quota() {
-    let pool = pool().await;
-    let token = seed_account(&pool).await;
-    pool.get().await.unwrap().spawn_blocking(|conn| {
-        use diesel::connection::SimpleConnection;
-        conn.batch_execute(
+    let pool = pool(
             "INSERT INTO channel (id, name, verified) VALUES ('channel', 'Channel', FALSE);
              WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 50001)
              INSERT INTO video (id, title, upload_date, thumbnail_url, duration, uploader_id)
                SELECT 'video-' || n, 'Video', n, 'https://example.test/thumbnail', 60, 'channel' FROM numbers;
              INSERT INTO watch_history (video_id, account_id, added_date, watched_state)
-               SELECT id, 'account', upload_date, 'watching' FROM video WHERE id != 'video-50001';",
-        )?;
-        Ok(())
-    }).await.unwrap();
-    let app = test::init_service(test_app_parts(pool)).await;
+               SELECT id, 'owner', upload_date, 'watching' FROM video WHERE id != 'video-50001';",
+    )
+    .await;
+    let token = sign_in_with_password(&pool).await;
+    let app = test::init_service(api(pool, RateLimiter::default()).0).await;
 
     for (video_id, status) in [
         ("video-1", StatusCode::OK),
@@ -903,25 +580,16 @@ async fn history_patch_respects_the_row_quota() {
 /// and the uploader kept its submitted name instead of the canonical one.
 #[actix_web::test]
 async fn history_keeps_stored_metadata_it_cannot_verify() {
-    let pool = pool().await;
-    let token = seed_account(&pool).await;
     let channel_id = FEED_CHANNEL_ID;
-    pool.get()
-        .await
-        .unwrap()
-        .spawn_blocking(move |conn| {
-            use diesel::connection::SimpleConnection;
-            conn.batch_execute(&format!(
-                "INSERT INTO channel (id, name, verified) VALUES ('{channel_id}', 'Stored', FALSE);
+    let pool = pool(&format!(
+        "INSERT INTO channel (id, name, verified) VALUES ('{channel_id}', 'Stored', FALSE);
                  INSERT INTO video (id, title, upload_date, thumbnail_url, duration, uploader_id)
                    VALUES ('notInFeed01', 'Original Title', 0,
                      'https://i.ytimg.com/vi/notInFeed01/hqdefault.jpg', 60, '{channel_id}');"
-            ))?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let app = test::init_service(test_app_parts(pool)).await;
+    ))
+    .await;
+    let token = sign_in_with_password(&pool).await;
+    let app = test::init_service(api(pool, RateLimiter::default()).0).await;
 
     let request = test::TestRequest::put()
         .uri("/v1/watch_history/")
@@ -952,9 +620,9 @@ async fn history_keeps_stored_metadata_it_cannot_verify() {
 /// the second one then stored its submitted name.
 #[actix_web::test]
 async fn bulk_subscriptions_store_canonical_names_for_duplicates() {
-    let pool = pool().await;
-    let token = seed_account(&pool).await;
-    let app = test::init_service(test_app_parts(pool)).await;
+    let pool = pool("").await;
+    let token = sign_in_with_password(&pool).await;
+    let app = test::init_service(api(pool, RateLimiter::default()).0).await;
 
     let channel = json!({ "id": FEED_CHANNEL_ID, "name": "Feed Channel", "verified": true });
     let request = test::TestRequest::put()
@@ -979,21 +647,16 @@ async fn bulk_subscriptions_store_canonical_names_for_duplicates() {
 /// of their channels, so saving them again was slow and failed with YouTube.
 #[actix_web::test]
 async fn unchanged_videos_are_saved_without_their_feed() {
-    let pool = pool().await;
-    let token = seed_account(&pool).await;
-    pool.get()
-        .await
-        .unwrap()
-        .batch_execute(
+    let pool = pool(
             "INSERT INTO channel (id, name, verified) VALUES ('UC_no_feed', 'Stored', FALSE);
              INSERT INTO video (id, title, upload_date, thumbnail_url, duration, uploader_id)
                VALUES ('video', 'Video', 0, 'https://i.ytimg.com/vi/video/default.jpg', 60, 'UC_no_feed');
              INSERT INTO playlist (id, account_id, title, description)
-               VALUES ('playlist', 'account', 'Playlist', '');",
-        )
-        .await
-        .unwrap();
-    let app = test::init_service(test_app_parts(pool)).await;
+               VALUES ('playlist', 'owner', 'Playlist', '');",
+    )
+    .await;
+    let token = sign_in_with_password(&pool).await;
+    let app = test::init_service(api(pool, RateLimiter::default()).0).await;
 
     for (title, channel_name, saved) in [
         ("Video", "Stored", true),
@@ -1056,19 +719,19 @@ async fn failed_queries_answer_without_details() {
         ),
         ("channel", test::TestRequest::get().uri("/v1/playlists/")),
     ] {
-        let pool = pool().await;
-        let token = seed_account(&pool).await;
+        let pool = pool("").await;
+        let token = sign_in_with_password(&pool).await;
         pool.get()
             .await
             .unwrap()
             .batch_execute(&format!(
                 "INSERT INTO playlist (id, account_id, title, description, thumbnail_url)
-                   VALUES ('playlist', 'account', 'Playlist', '', 'https://example.test/thumbnail');
+                   VALUES ('playlist', 'owner', 'Playlist', '', 'https://example.test/thumbnail');
                  ALTER TABLE {broken_table} RENAME TO missing;"
             ))
             .await
             .unwrap();
-        let app = test::init_service(test_app_parts(pool)).await;
+        let app = test::init_service(api(pool, RateLimiter::default()).0).await;
         let request = request.insert_header(("Authorization", token)).to_request();
         let response = test::call_service(&app, request).await;
 

@@ -66,9 +66,11 @@ pub struct EncryptedSyncManifest {
     pub legacy_encrypted_data: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, QueryableByName)]
 pub struct EncryptedSyncCollectionRevision {
+    #[diesel(sql_type = diesel::sql_types::Text)]
     pub collection: String,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
     pub revision: i64,
 }
 
@@ -86,7 +88,7 @@ pub struct EncryptedSyncCollectionResponse {
     pub changes: Option<Vec<EncryptedSyncChange>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, Queryable)]
 pub struct EncryptedSyncChange {
     pub revision: i64,
     pub payload: String,
@@ -341,7 +343,6 @@ pub struct JwtClaims {
     /// User ID.
     pub sub: String,
     /// Database-backed account session ID.
-    #[serde(default)]
     pub jti: Option<String>,
     pub exp: usize,
 }

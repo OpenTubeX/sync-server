@@ -8,7 +8,7 @@ use crate::{
     WebData,
     database::{
         channel::create_or_update_channel,
-        quota::{count_watch_history, lock_account_quota},
+        quota::{count_watch_history, lock_account},
         video::{create_or_update_video, create_video_if_missing},
         watch_history::{
             DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, add_or_update_video_to_watch_history,
@@ -19,8 +19,8 @@ use crate::{
     dto::{CreateVideo, ExtendedWatchHistoryItem, WatchedState},
     get_db_conn,
     handlers::{
-        HandlerError, HandlerResult, ScopedHandler, check_already_over_quota, check_bulk_size,
-        check_stored_rows, user::auth_middleware,
+        HandlerError, HandlerResult, ScopedHandler, check_bulk_size, check_stored_rows,
+        user::auth_middleware,
     },
     models::{Account, WatchHistoryItem},
     validation::validate_videos,
@@ -71,12 +71,12 @@ async fn store_watch_history_items(
         .unzip();
 
     let mut conn = get_db_conn!(pool);
-    check_already_over_quota(count_watch_history(&mut conn, account_id).await?)?;
+    check_stored_rows(count_watch_history(&mut conn, account_id).await?)?;
     let verified = validate_videos(conn, &mut videos).await?;
 
     let mut conn = get_db_conn!(pool);
     conn.transaction::<_, HandlerError, _>(async |conn| {
-        lock_account_quota(conn, account_id).await?;
+        lock_account(conn, account_id).await?;
         for (entry, video, verified) in izip!(&entries, &videos, &verified) {
             if verified.channel {
                 create_or_update_channel(conn, &video.uploader).await?;
@@ -90,11 +90,7 @@ async fn store_watch_history_items(
             add_or_update_video_to_watch_history(conn, entry).await?;
         }
 
-        // Authoritative check on the rows that now exist. History entries are
-        // upserts, so counting afterwards is the only way to charge for what
-        // was actually added; an error here rolls the batch back.
-        check_stored_rows(count_watch_history(conn, account_id).await?)?;
-        Ok(())
+        check_stored_rows(count_watch_history(conn, account_id).await?)
     })
     .await
 }
@@ -180,10 +176,7 @@ async fn get_from_watch_history(
 ) -> HandlerResult<impl Responder> {
     let mut conn = get_db_conn!(pool);
 
-    match get_watch_history_entry(&mut conn, &account.id, &video_id)
-        .await
-        .map_err(HandlerError::database)?
-    {
+    match get_watch_history_entry(&mut conn, &account.id, &video_id).await? {
         Some((metadata, video, channel)) => Ok(HttpResponse::Ok().json(ExtendedWatchHistoryItem {
             video: CreateVideo::from((&video, &channel)),
             metadata: metadata.clone(),
@@ -206,8 +199,7 @@ async fn add_to_watch_history(
     // normalized, or kept out in favor of a stored copy.
     let mut conn = get_db_conn!(pool);
     let (metadata, video, channel) = get_watch_history_entry(&mut conn, &account.id, &video_id)
-        .await
-        .map_err(HandlerError::database)?
+        .await?
         .ok_or(HandlerError::InternalDatabaseError)?;
 
     Ok(HttpResponse::Ok().json(ExtendedWatchHistoryItem {
@@ -233,18 +225,9 @@ async fn update_watch_history_video_state(
     // This adds the entry if it doesn't exist yet, so it's subject to the quota.
     conn.transaction::<_, HandlerError, _>(async |conn| {
         let (item, account_id) = (&watch_history_item, &watch_history_item.account_id);
-        lock_account_quota(conn, account_id)
-            .await
-            .map_err(HandlerError::database)?;
-        add_or_update_video_to_watch_history(conn, item)
-            .await
-            .map_err(HandlerError::database)?;
-        check_stored_rows(
-            count_watch_history(conn, account_id)
-                .await
-                .map_err(HandlerError::database)?,
-        )?;
-        Ok(())
+        lock_account(conn, account_id).await?;
+        add_or_update_video_to_watch_history(conn, item).await?;
+        check_stored_rows(count_watch_history(conn, account_id).await?)
     })
     .await?;
 
@@ -256,10 +239,8 @@ async fn update_watch_history_video_state(
 async fn clear_watch_history(account: Account, pool: WebData) -> HandlerResult<impl Responder> {
     let mut conn = get_db_conn!(pool);
 
-    match clear_watch_history_by_account_id(&mut conn, &account.id).await {
-        Ok(()) => Ok(HttpResponse::Ok()),
-        Err(err) => Err(HandlerError::from(err)),
-    }
+    clear_watch_history_by_account_id(&mut conn, &account.id).await?;
+    Ok(HttpResponse::Ok())
 }
 
 #[utoipa::path(responses((status = OK)), security(("api_jwt_token" = [])))]
@@ -271,8 +252,6 @@ async fn remove_from_watch_history(
 ) -> HandlerResult<impl Responder> {
     let mut conn = get_db_conn!(pool);
 
-    match remove_video_from_watch_history(&mut conn, &account.id, &video_id).await {
-        Ok(()) => Ok(HttpResponse::Ok()),
-        Err(err) => Err(HandlerError::from(err)),
-    }
+    remove_video_from_watch_history(&mut conn, &account.id, &video_id).await?;
+    Ok(HttpResponse::Ok())
 }

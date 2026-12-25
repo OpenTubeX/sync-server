@@ -1,6 +1,4 @@
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::LazyLock;
 
 use actix_web::body::MessageBody;
 use actix_web::dev::{ServiceFactory, ServiceRequest, ServiceResponse};
@@ -17,12 +15,12 @@ use crate::dto::{
 };
 use crate::handlers::session::{is_base64url, now_ms, validate_device_id, validate_device_name};
 use crate::handlers::user::{
-    authenticate_account, new_pairing_account_session, request_within_rate_limit, session_token,
+    authenticate_account, new_account_session, request_within_rate_limit, session_token,
     validate_encrypted_device_info,
 };
 use crate::handlers::{HandlerError, HandlerResult, ScopedHandler};
-use crate::models::{Account, PairingSession};
-use crate::rate_limit::RateLimiter;
+use crate::models::{Account, AccountSession, PairingSession};
+use crate::rate_limit::{MAX_TRACKED_CLIENTS, RateLimiter, WINDOW};
 use crate::{WebData, get_db_conn};
 
 const PAIRING_TTL_MS: i64 = 2 * 60 * 1000;
@@ -35,46 +33,12 @@ const MIN_ENCRYPTED_PAYLOAD_BYTES: usize = 96;
 const MAX_ENCRYPTED_PAYLOAD_BYTES: usize = 1536;
 const MAX_ENCRYPTED_PAYLOAD_LENGTH: usize = 2048;
 const MAX_PAIRING_REQUESTS_PER_MINUTE: u32 = 120;
-const MAX_TRACKED_ACCOUNTS: usize = 100_000;
 
-struct PairingRateWindow {
-    started_at: Instant,
-    count: u32,
-}
-
-struct PairingRateLimiter {
-    windows: Mutex<HashMap<String, PairingRateWindow>>,
-}
-
-impl PairingRateLimiter {
-    fn check(&self, owner_id: &str) -> bool {
-        let now = Instant::now();
-        let mut windows = self.windows.lock().expect("pairing rate limiter poisoned");
-        if windows.len() >= MAX_TRACKED_ACCOUNTS && !windows.contains_key(owner_id) {
-            windows.retain(|_, window| {
-                now.duration_since(window.started_at) < Duration::from_secs(60)
-            });
-            if windows.len() >= MAX_TRACKED_ACCOUNTS {
-                return false;
-            }
-        }
-        let window = windows
-            .entry(owner_id.to_owned())
-            .or_insert(PairingRateWindow {
-                started_at: now,
-                count: 0,
-            });
-        if now.duration_since(window.started_at) >= Duration::from_secs(60) {
-            window.started_at = now;
-            window.count = 0;
-        }
-        window.count += 1;
-        window.count <= MAX_PAIRING_REQUESTS_PER_MINUTE
-    }
-}
-
-static PAIRING_RATE_LIMITER: LazyLock<PairingRateLimiter> = LazyLock::new(|| PairingRateLimiter {
-    windows: Mutex::new(HashMap::new()),
+static PAIRING_RATE_LIMITER: LazyLock<RateLimiter<String>> = LazyLock::new(|| {
+    let mut limiter =
+        RateLimiter::with_capacity(MAX_PAIRING_REQUESTS_PER_MINUTE, WINDOW, MAX_TRACKED_CLIENTS);
+    limiter.refuse_when_full = true;
+    limiter
 });
 
 pub struct PairingHandler {}
@@ -101,7 +65,7 @@ impl ScopedHandler for PairingHandler {
 }
 
 fn check_account_rate_limit(account: &Account) -> HandlerResult<()> {
-    if !PAIRING_RATE_LIMITER.check(&account.id) {
+    if !PAIRING_RATE_LIMITER.allow(account.id.clone()) {
         return Err(HandlerError::TooManyRequests);
     }
     Ok(())
@@ -109,9 +73,7 @@ fn check_account_rate_limit(account: &Account) -> HandlerResult<()> {
 
 fn validate_session_id(value: &str) -> HandlerResult<()> {
     if !is_base64url(value, SESSION_ID_BYTES) {
-        return Err(HandlerError::ValidationErrorWithContext(
-            "invalid pairing session id".to_owned(),
-        ));
+        return Err(HandlerError::invalid("invalid pairing session id"));
     }
     Ok(())
 }
@@ -123,13 +85,13 @@ fn validate_pairing_fields(
     recipient_device_name: &str,
 ) -> HandlerResult<()> {
     if version != PAIRING_PROTOCOL_VERSION {
-        return Err(HandlerError::ValidationErrorWithContext(
-            "unsupported pairing protocol version".to_owned(),
+        return Err(HandlerError::invalid(
+            "unsupported pairing protocol version",
         ));
     }
     if !is_base64url(recipient_public_key, PUBLIC_KEY_BYTES) {
-        return Err(HandlerError::ValidationErrorWithContext(
-            "invalid pairing recipient public key".to_owned(),
+        return Err(HandlerError::invalid(
+            "invalid pairing recipient public key",
         ));
     }
     validate_device_id(recipient_device_id)?;
@@ -145,8 +107,8 @@ fn validate_create(form: &CreatePairingSession) -> HandlerResult<()> {
         &form.recipient_device_name,
     )?;
     if !is_base64url(&form.recipient_token_hash, RECIPIENT_TOKEN_BYTES) {
-        return Err(HandlerError::ValidationErrorWithContext(
-            "invalid pairing recipient token hash".to_owned(),
+        return Err(HandlerError::invalid(
+            "invalid pairing recipient token hash",
         ));
     }
     Ok(())
@@ -174,9 +136,7 @@ fn validate_approval(form: &ApprovePairingSession) -> HandlerResult<()> {
                 && URL_SAFE_NO_PAD.encode(bytes) == form.encrypted_payload
         });
     if !valid_payload {
-        return Err(HandlerError::ValidationErrorWithContext(
-            "invalid encrypted pairing payload".to_owned(),
-        ));
+        return Err(HandlerError::invalid("invalid encrypted pairing payload"));
     }
     Ok(())
 }
@@ -223,7 +183,7 @@ async fn create_pairing_session(
         return Err(HandlerError::TooManyRequests);
     }
     validate_create(&form)?;
-    let now = now_ms()?;
+    let now = now_ms();
     let session = PairingSession {
         id: form.id.clone(),
         version: i16::from(form.version),
@@ -237,10 +197,7 @@ async fn create_pairing_session(
         expires_at: now + PAIRING_TTL_MS,
     };
     let mut conn = get_db_conn!(pool);
-    match pairing::create(&mut conn, &session, now)
-        .await
-        .map_err(HandlerError::database)?
-    {
+    match pairing::create(&mut conn, &session, now).await? {
         pairing::CreateResult::Created => Ok(HttpResponse::Created().json(response(session))),
         pairing::CreateResult::Duplicate => Err(HandlerError::PairingConflict),
         pairing::CreateResult::LimitExceeded => Err(HandlerError::PairingLimitExceeded),
@@ -257,9 +214,8 @@ async fn get_pairing_session(
     validate_session_id(&id)?;
     let token_hash = recipient_token_hash(&request)?;
     let mut conn = get_db_conn!(pool);
-    let session = pairing::get(&mut conn, &id, &token_hash, now_ms()?)
-        .await
-        .map_err(HandlerError::database)?
+    let session = pairing::get(&mut conn, &id, &token_hash, now_ms())
+        .await?
         .ok_or(HandlerError::PairingNotFound)?;
     Ok(web::Json(response(session)))
 }
@@ -289,21 +245,23 @@ async fn claim_pairing_session(
         expires_at: 0,
     };
     let mut conn = get_db_conn!(pool);
-    let account_session = new_pairing_account_session(
-        &account,
-        candidate.id.clone(),
-        candidate.recipient_device_id.clone(),
-        form.encrypted_device_info.clone(),
-    )?;
+    let account_session = AccountSession {
+        encrypted_device_info: form.encrypted_device_info.clone(),
+        pending_pairing: true,
+        ..new_account_session(
+            &account,
+            candidate.id.clone(),
+            candidate.recipient_device_id.clone(),
+        )
+    };
     let (session, account_session) = match pairing::claim(
         &mut conn,
         &account.id,
         &candidate,
         &account_session,
-        now_ms()?,
+        now_ms(),
     )
-    .await
-    .map_err(HandlerError::database)?
+    .await?
     {
         pairing::ClaimResult::Claimed {
             pairing,
@@ -338,10 +296,9 @@ async fn approve_pairing_session(
         &id,
         &form.approving_device_id,
         &form.encrypted_payload,
-        now_ms()?,
+        now_ms(),
     )
-    .await
-    .map_err(HandlerError::database)?;
+    .await?;
     if !approved {
         return Err(HandlerError::PairingConflict);
     }
@@ -358,9 +315,8 @@ async fn consume_pairing_session(
     validate_session_id(&id)?;
     let token_hash = recipient_token_hash(&request)?;
     let mut conn = get_db_conn!(pool);
-    let session = pairing::consume(&mut conn, &id, &token_hash, now_ms()?)
-        .await
-        .map_err(HandlerError::database)?
+    let session = pairing::consume(&mut conn, &id, &token_hash, now_ms())
+        .await?
         .ok_or(HandlerError::PairingNotFound)?;
     Ok(web::Json(PairingPayloadResponse {
         approving_device_id: session
@@ -382,10 +338,7 @@ async fn cancel_pairing_session(
     validate_session_id(&id)?;
     let token_hash = recipient_token_hash(&request)?;
     let mut conn = get_db_conn!(pool);
-    if !pairing::cancel(&mut conn, &id, &token_hash)
-        .await
-        .map_err(HandlerError::database)?
-    {
+    if !pairing::cancel(&mut conn, &id, &token_hash).await? {
         return Err(HandlerError::PairingNotFound);
     }
     Ok(HttpResponse::NoContent())
@@ -393,20 +346,13 @@ async fn cancel_pairing_session(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-
-    use actix_web::{App, http::StatusCode, test as actix_test};
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use utoipa_actix_web::{AppExt, scope};
 
     use super::{
-        ApprovePairingSession, ClaimPairingSession, CreatePairingSession, PairingHandler,
-        validate_approval, validate_claim, validate_create,
+        ApprovePairingSession, ClaimPairingSession, CreatePairingSession, validate_approval,
+        validate_claim, validate_create,
     };
-    use super::{MAX_PAIRING_REQUESTS_PER_MINUTE, PairingRateLimiter};
-    use crate::handlers::{ScopedHandler, encrypted_sync::EncryptedSyncHandler};
 
     fn encoded(byte: u8, length: usize) -> String {
         URL_SAFE_NO_PAD.encode(vec![byte; length])
@@ -456,40 +402,5 @@ mod tests {
             encrypted_payload: "=".repeat(256),
         };
         assert!(validate_approval(&approval).is_err());
-    }
-
-    #[test]
-    fn pairing_requests_are_rate_limited_per_account() {
-        let limiter = PairingRateLimiter {
-            windows: Mutex::new(HashMap::new()),
-        };
-        for _ in 0..MAX_PAIRING_REQUESTS_PER_MINUTE {
-            assert!(limiter.check("account-a"));
-        }
-        assert!(!limiter.check("account-a"));
-        assert!(limiter.check("account-b"));
-    }
-
-    #[actix_web::test]
-    async fn pairing_route_is_reachable_after_encrypted_sync_routes() {
-        let (app, _) = App::new()
-            .into_utoipa_app()
-            .service(
-                scope::scope("/v1")
-                    .service(EncryptedSyncHandler::get_service())
-                    .service(PairingHandler::get_service()),
-            )
-            .split_for_parts();
-        let app = actix_test::init_service(app).await;
-
-        let request = actix_test::TestRequest::get()
-            .uri("/v1/pairing/not-a-session")
-            .to_request();
-        let status = match actix_test::try_call_service(&app, request).await {
-            Ok(response) => response.status(),
-            Err(error) => error.as_response_error().status_code(),
-        };
-
-        assert_ne!(status, StatusCode::NOT_FOUND);
     }
 }

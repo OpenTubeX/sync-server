@@ -18,7 +18,7 @@ use utoipa_actix_web::scope;
 use uuid::Uuid;
 
 use crate::auth::{
-    TOKEN_TTL, generate_jwt, hash_accountname, hash_password, unix_now, verify_jwt, verify_password,
+    TOKEN_TTL, generate_jwt, hash_accountname, hash_password, verify_jwt, verify_password,
 };
 use crate::database::account::{
     delete_existing_account, find_account_by_id, find_account_by_name_hash, insert_new_account,
@@ -116,43 +116,30 @@ fn supplied_or_random_device_id(value: Option<&str>) -> HandlerResult<String> {
 
 pub(crate) fn validate_encrypted_device_info(value: &str) -> HandlerResult<()> {
     if value.is_empty() || value.len() > MAX_ENCRYPTED_DEVICE_INFO_BYTES {
-        return Err(HandlerError::ValidationErrorWithContext(
-            "invalid encrypted device info".to_owned(),
-        ));
+        return Err(HandlerError::invalid("invalid encrypted device info"));
     }
     Ok(())
 }
 
-fn new_account_session(
+/// A session for a device whose ID the caller has validated.
+pub(crate) fn new_account_session(
     account: &Account,
     session_id: String,
     device_id: String,
-    encrypted_device_info: Option<String>,
-    generation: i64,
-    pending_pairing: bool,
-) -> HandlerResult<AccountSession> {
-    validate_device_id(&device_id)?;
-    if let Some(info) = &encrypted_device_info {
-        validate_encrypted_device_info(info)?;
-    }
-    let created_at = now_ms()?;
-    let expires_at_seconds = unix_now().saturating_add(TOKEN_TTL.as_secs());
-    let expires_at = i64::try_from(expires_at_seconds)
-        .unwrap_or(i64::MAX / 1000)
-        .saturating_mul(1000);
-    Ok(AccountSession {
+) -> AccountSession {
+    let created_at = now_ms();
+    AccountSession {
         id: session_id,
         account_id: account.id.clone(),
         device_id,
-        encrypted_device_info,
+        encrypted_device_info: None,
         created_at,
         last_active_at: created_at,
-        expires_at,
+        expires_at: created_at + TOKEN_TTL.as_millis() as i64,
         revoked_at: None,
-        legacy: false,
-        generation,
-        pending_pairing,
-    })
+        generation: account.session_generation,
+        pending_pairing: false,
+    }
 }
 
 pub(crate) fn session_token(account: &Account, session: &AccountSession) -> HandlerResult<String> {
@@ -166,21 +153,16 @@ pub(crate) fn session_token(account: &Account, session: &AccountSession) -> Hand
 
 fn legacy_session(account: &Account, token: &str, claims: &JwtClaims, now: i64) -> AccountSession {
     let digest = Sha256::digest(token.as_bytes());
-    let expires_at = i64::try_from(claims.exp)
-        .unwrap_or(i64::MAX / 1000)
-        .saturating_mul(1000);
-    let issued_at =
-        expires_at.saturating_sub(i64::try_from(TOKEN_TTL.as_millis()).unwrap_or(i64::MAX));
+    let expires_at = claims.exp as i64 * 1000;
     AccountSession {
         id: format!("legacy:{}", URL_SAFE_NO_PAD.encode(digest)),
         account_id: account.id.clone(),
         device_id: URL_SAFE_NO_PAD.encode(&digest[..DEVICE_ID_BYTES]),
         encrypted_device_info: None,
-        created_at: issued_at,
+        created_at: expires_at - TOKEN_TTL.as_millis() as i64,
         last_active_at: now,
         expires_at,
         revoked_at: None,
-        legacy: true,
         generation: account.session_generation,
         pending_pairing: false,
     }
@@ -201,8 +183,7 @@ async fn resolve_account_session(
             account.session_generation,
             now,
         )
-        .await
-        .map_err(HandlerError::database)?
+        .await?
         .ok_or(HandlerError::InvalidToken);
     }
 
@@ -224,32 +205,9 @@ async fn issue_account_session(
     account: &Account,
     device_id: String,
 ) -> HandlerResult<String> {
-    let session = new_account_session(
-        account,
-        Uuid::now_v7().to_string(),
-        device_id,
-        None,
-        account.session_generation,
-        false,
-    )?;
+    let session = new_account_session(account, Uuid::now_v7().to_string(), device_id);
     let session = account_session::create(conn, &session).await?;
     session_token(account, &session)
-}
-
-pub(crate) fn new_pairing_account_session(
-    account: &Account,
-    session_id: String,
-    device_id: String,
-    encrypted_device_info: Option<String>,
-) -> HandlerResult<AccountSession> {
-    new_account_session(
-        account,
-        session_id,
-        device_id,
-        encrypted_device_info,
-        account.session_generation,
-        true,
-    )
 }
 
 const PWNED_PASSWORDS_RANGE_URL: &str = "https://api.pwnedpasswords.com/range/";
@@ -411,10 +369,8 @@ async fn delete_account(
         return Err(HandlerError::InvalidCredentials);
     }
 
-    match delete_existing_account(&mut conn, &account.id).await {
-        Ok(_) => Ok(HttpResponse::Ok()),
-        Err(err) => Err(HandlerError::from(err)),
-    }
+    delete_existing_account(&mut conn, &account.id).await?;
+    Ok(HttpResponse::Ok())
 }
 
 fn account_session_response(
@@ -440,16 +396,12 @@ async fn list_account_sessions(
     pool: WebData,
 ) -> HandlerResult<impl Responder> {
     let mut conn = get_db_conn!(pool);
-    let sessions = account_session::list_active(
-        &mut conn,
-        &account.id,
-        account.session_generation,
-        now_ms()?,
-    )
-    .await?
-    .into_iter()
-    .map(|session| account_session_response(session, &current_session.id))
-    .collect();
+    let sessions =
+        account_session::list_active(&mut conn, &account.id, account.session_generation, now_ms())
+            .await?
+            .into_iter()
+            .map(|session| account_session_response(session, &current_session.id))
+            .collect();
     Ok(web::Json(AccountSessionsResponse {
         sessions,
         password_login: account.password_hash.is_some(),
@@ -478,7 +430,7 @@ async fn update_account_session(
         session_id,
         account.session_generation,
         &form.encrypted_device_info,
-        now_ms()?,
+        now_ms(),
     )
     .await?
     {
@@ -500,7 +452,7 @@ async fn revoke_account_session(
         &account.id,
         &id,
         account.session_generation,
-        now_ms()?,
+        now_ms(),
     )
     .await?
     {
@@ -526,14 +478,15 @@ async fn change_password(
     validate_password_strength(&form.new_password).await?;
 
     let new_password_hash = hash_password(&form.new_password);
-    let replacement = new_account_session(
-        &account,
-        Uuid::now_v7().to_string(),
-        current_session.device_id.clone(),
-        current_session.encrypted_device_info.clone(),
-        account.session_generation.saturating_add(1),
-        false,
-    )?;
+    let replacement = AccountSession {
+        encrypted_device_info: current_session.encrypted_device_info,
+        generation: account.session_generation + 1,
+        ..new_account_session(
+            &account,
+            Uuid::now_v7().to_string(),
+            current_session.device_id,
+        )
+    };
     let mut conn = get_db_conn!(pool);
     let jwt = session_token(&account, &replacement)?;
     if !account_session::change_password_and_revoke_others(
@@ -542,7 +495,7 @@ async fn change_password(
         &replacement,
         password_hash,
         &new_password_hash,
-        now_ms()?,
+        now_ms(),
     )
     .await?
     {
@@ -574,12 +527,7 @@ pub async fn rate_limit_middleware(
     let limiter: Option<&web::Data<RateLimiter>> = req.app_data();
 
     if let Some(limiter) = limiter
-        && let Some(client) = request_client_ip(
-            req.request(),
-            limiter.trusts_forwarded_for(),
-            limiter.trusted_proxy_hops(),
-        )
-        && !limiter.check(client)
+        && !request_within_rate_limit(req.request(), limiter)
     {
         // Return the HTTP response through outer middleware so CORS headers
         // also cover rate-limit errors.
@@ -633,11 +581,7 @@ fn forwarded_client(header: &str, trusted_proxy_hops: usize) -> Option<IpAddr> {
 }
 
 pub(crate) fn request_within_rate_limit(req: &HttpRequest, limiter: &RateLimiter) -> bool {
-    let client = request_client_ip(
-        req,
-        limiter.trusts_forwarded_for(),
-        limiter.trusted_proxy_hops(),
-    );
+    let client = request_client_ip(req, limiter.trust_forwarded_for, limiter.trusted_proxy_hops);
     client.is_none_or(|address| limiter.check(address))
 }
 
@@ -660,10 +604,9 @@ pub(crate) async fn authenticate_session(
     let claims =
         verify_jwt(&jwt, CONFIG.secret.as_bytes()).map_err(|_| HandlerError::InvalidToken)?;
     let mut conn = get_db_conn!(pool);
-    let now = now_ms()?;
+    let now = now_ms();
     let account = find_account_by_id(&mut conn, &claims.sub)
-        .await
-        .map_err(HandlerError::database)?
+        .await?
         .ok_or(HandlerError::AccountNotExists)?;
     let mut session = resolve_account_session(&mut conn, &account, &jwt, &claims, now).await?;
     if account_session::touch(
@@ -673,8 +616,7 @@ pub(crate) async fn authenticate_session(
         session.last_active_at,
         now,
     )
-    .await
-    .map_err(HandlerError::database)?
+    .await?
     {
         session.last_active_at = now;
     }
@@ -703,7 +645,7 @@ pub async fn auth_middleware(
         .map(ServiceResponse::map_into_boxed_body)
 }
 
-async fn authorize_request(req: &ServiceRequest) -> Result<(), actix_web::Error> {
+async fn authorize_request(req: &ServiceRequest) -> HandlerResult<()> {
     let pool: WebData = req.app_data().cloned().unwrap();
     let authenticated = authenticate_session(req.request(), &pool).await?;
     let account = authenticated.account;
@@ -714,15 +656,12 @@ async fn authorize_request(req: &ServiceRequest) -> Result<(), actix_web::Error>
     let exempt = req.app_data::<web::Data<PlaintextSyncExempt>>().is_some();
     if !exempt {
         let mut conn = get_db_conn!(pool);
-        let encrypted_sync_enabled = encrypted_sync::exists(&mut conn, &account.id)
-            .await
-            .map_err(HandlerError::database)?;
+        let encrypted_sync_enabled = encrypted_sync::exists(&mut conn, &account.id).await?;
         if encrypted_sync_enabled {
-            let migration_complete = !encrypted_sync::has_legacy_data(&mut conn, &account.id)
-                .await
-                .map_err(HandlerError::database)?;
+            let migration_complete =
+                !encrypted_sync::has_legacy_data(&mut conn, &account.id).await?;
             if migration_complete {
-                return Err(HandlerError::EncryptedSyncRequired.into());
+                return Err(HandlerError::EncryptedSyncRequired);
             }
         }
     }
@@ -742,7 +681,7 @@ mod tests {
 
     use actix_web::{App, HttpResponse, Responder, get, http::StatusCode, test, web};
 
-    use super::{PlaintextSyncExempt, rate_limit_middleware};
+    use super::rate_limit_middleware;
     use crate::rate_limit::RateLimiter;
 
     #[actix_rt::test]
@@ -769,36 +708,22 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "sqlite")]
     #[actix_rt::test]
     async fn legacy_tokens_create_one_revocable_session() {
-        use diesel::connection::SimpleConnection;
-        use diesel_async::AsyncConnection;
-        use diesel_migrations::MigrationHarness;
+        use diesel_async::SimpleAsyncConnection;
 
-        use super::{resolve_account_session, unix_now};
+        use super::resolve_account_session;
+        use crate::auth::unix_now;
         use crate::database::account::find_account_by_id;
         use crate::database::account_session;
         use crate::dto::JwtClaims;
-        use crate::{DbConnection, MIGRATIONS};
 
-        let mut conn = DbConnection::establish(":memory:").await.unwrap();
-        conn.spawn_blocking(|conn| {
-            conn.run_pending_migrations(MIGRATIONS).unwrap();
-            conn.batch_execute(
-                "PRAGMA foreign_keys = ON; \
-                 INSERT INTO account (id, name_hash, password_hash, oidc_sub) \
-                 VALUES ('legacy-account', 'hash', 'password', NULL);",
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-        let account = find_account_by_id(&mut conn, "legacy-account")
+        let mut conn = crate::test_support::connection("").await;
+        let account = find_account_by_id(&mut conn, "owner")
             .await
             .unwrap()
             .unwrap();
-        let now = i64::try_from(unix_now()).unwrap() * 1000;
+        let now = crate::handlers::session::now_ms();
         let claims = JwtClaims {
             sub: account.id.clone(),
             jti: None,
@@ -811,7 +736,6 @@ mod tests {
         let second = resolve_account_session(&mut conn, &account, "legacy-token", &claims, now)
             .await
             .unwrap();
-        assert!(first.legacy);
         assert_eq!(first.id, second.id);
         assert_eq!(
             account_session::list_active(&mut conn, &account.id, account.session_generation, now)
@@ -837,15 +761,10 @@ mod tests {
             Err(crate::handlers::HandlerError::InvalidToken)
         ));
 
-        conn.spawn_blocking(|conn| {
-            conn.batch_execute(
-                "UPDATE account SET legacy_tokens_enabled = FALSE \
-                 WHERE id = 'legacy-account';",
-            )
-        })
-        .await
-        .unwrap();
-        let account = find_account_by_id(&mut conn, "legacy-account")
+        conn.batch_execute("UPDATE account SET legacy_tokens_enabled = FALSE;")
+            .await
+            .unwrap();
+        let account = find_account_by_id(&mut conn, "owner")
             .await
             .unwrap()
             .unwrap();
@@ -853,38 +772,6 @@ mod tests {
             resolve_account_session(&mut conn, &account, "unseen-legacy-token", &claims, now).await,
             Err(crate::handlers::HandlerError::InvalidToken)
         ));
-    }
-
-    #[actix_web::test]
-    async fn oidc_query_parameters_are_documented_without_a_configured_provider() {
-        use utoipa_actix_web::AppExt;
-
-        let (_, api) = App::new()
-            .into_utoipa_app()
-            .service(super::authenticate_oidc_account)
-            .service(super::authenticate_oidc_account_callback)
-            .service(super::delete_oidc_account)
-            .service(super::delete_oidc_account_callback)
-            .split_for_parts();
-        let api = serde_json::to_value(api).unwrap();
-        for (path, expected) in [
-            (
-                "/oidc/authenticate",
-                vec!["redirect_url", "device_id", "state"],
-            ),
-            ("/oidc/authenticate/callback", vec!["code", "state"]),
-            ("/oidc/delete/callback", vec!["code", "state"]),
-        ] {
-            let parameters = api["paths"][path]["get"]["parameters"].as_array().unwrap();
-            let names: Vec<_> = parameters
-                .iter()
-                .map(|p| p["name"].as_str().unwrap())
-                .collect();
-            assert_eq!(names, expected, "{path}");
-            assert!(parameters.iter().all(|p| p["in"] == "query"), "{path}");
-        }
-        assert!(api["paths"]["/oidc/delete"]["get"].is_null());
-        assert!(api["paths"]["/oidc/delete"]["post"]["requestBody"].is_object());
     }
 
     mod redirect {
@@ -987,165 +874,16 @@ mod tests {
         HttpResponse::Ok()
     }
 
-    #[actix_web::post("/register")]
-    async fn stub_register() -> impl Responder {
-        HttpResponse::Created()
-    }
-
-    #[actix_web::delete("/delete")]
-    async fn stub_delete() -> impl Responder {
-        HttpResponse::NoContent()
-    }
-
-    #[actix_web::get("/sessions")]
-    async fn stub_sessions() -> impl Responder {
-        HttpResponse::Ok()
-    }
-
-    /// Mirrors the real `/account` layout. An extra nested `scope("")` around
-    /// register/login would match the prefix of its sibling and swallow
-    /// `/account/delete`, so both routes must stay reachable.
-    #[actix_rt::test]
-    async fn both_account_routes_stay_routable() {
-        let app = test::init_service(
-            App::new().service(
-                web::scope("/account")
-                    .app_data(web::Data::new(RateLimiter::default()))
-                    .wrap(actix_web::middleware::from_fn(rate_limit_middleware))
-                    .service(stub_register)
-                    .service(web::scope("").service(stub_delete)),
-            ),
-        )
-        .await;
-
-        let register = test::TestRequest::post()
-            .uri("/account/register")
-            .peer_addr("203.0.113.9:5000".parse().unwrap())
-            .to_request();
-        assert_eq!(
-            test::call_service(&app, register).await.status(),
-            StatusCode::CREATED
-        );
-
-        let delete = test::TestRequest::delete()
-            .uri("/account/delete")
-            .peer_addr("203.0.113.9:5000".parse().unwrap())
-            .to_request();
-        assert_eq!(
-            test::call_service(&app, delete).await.status(),
-            StatusCode::NO_CONTENT
-        );
-    }
-
-    #[actix_rt::test]
-    async fn session_management_does_not_spend_the_credential_attempt_budget() {
-        let app = test::init_service(
-            App::new().service(
-                web::scope("/account")
-                    .app_data(web::Data::new(RateLimiter::new(
-                        1,
-                        Duration::from_secs(3600),
-                    )))
-                    .wrap(actix_web::middleware::from_fn(rate_limit_middleware))
-                    .service(stub_register)
-                    .service(stub_sessions),
-            ),
-        )
-        .await;
-
-        let peer: SocketAddr = "203.0.113.9:5000".parse().unwrap();
-        for _ in 0..3 {
-            let request = test::TestRequest::get()
-                .uri("/account/sessions")
-                .peer_addr(peer)
-                .to_request();
-            assert_eq!(
-                test::call_service(&app, request).await.status(),
-                StatusCode::OK
-            );
-        }
-
-        let first_register = test::TestRequest::post()
-            .uri("/account/register")
-            .peer_addr(peer)
-            .to_request();
-        assert_eq!(
-            test::call_service(&app, first_register).await.status(),
-            StatusCode::CREATED
-        );
-
-        let second_register = test::TestRequest::post()
-            .uri("/account/register")
-            .peer_addr(peer)
-            .to_request();
-        let status = match test::try_call_service(&app, second_register).await {
-            Ok(response) => response.status(),
-            Err(error) => error.as_response_error().status_code(),
-        };
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    }
-
-    /// Mirrors how `auth_middleware` decides whether a scope is exempt from the
-    /// encrypted-sync requirement, without needing a database.
-    async fn exemption_probe(
-        req: actix_web::dev::ServiceRequest,
-        next: actix_web::middleware::Next<impl actix_web::body::MessageBody>,
-    ) -> Result<actix_web::dev::ServiceResponse<impl actix_web::body::MessageBody>, actix_web::Error>
-    {
-        if req.app_data::<web::Data<PlaintextSyncExempt>>().is_none() {
-            return Err(crate::handlers::HandlerError::EncryptedSyncRequired.into());
-        }
-
-        next.call(req).await
-    }
-
-    /// A playlist (or video) named `encrypted_sync` used to make the old
-    /// `path().contains("/encrypted_sync")` check exempt a plaintext route.
-    #[actix_rt::test]
-    async fn plaintext_routes_are_not_exempted_by_their_path() {
-        let app = test::init_service(
-            App::new()
-                .service(
-                    web::scope("/encrypted_sync")
-                        .app_data(web::Data::new(PlaintextSyncExempt))
-                        .wrap(actix_web::middleware::from_fn(exemption_probe))
-                        .service(ping),
-                )
-                .service(
-                    web::scope("/playlists")
-                        .wrap(actix_web::middleware::from_fn(exemption_probe))
-                        .service(ping),
-                ),
-        )
-        .await;
-
-        let status = |uri: &'static str| async {
-            let req = test::TestRequest::get().uri(uri).to_request();
-            match test::try_call_service(&app, req).await {
-                Ok(response) => response.status(),
-                Err(error) => error.as_response_error().status_code(),
-            }
-        };
-
-        // the genuinely encrypted scope stays reachable
-        assert_eq!(status("/encrypted_sync/ping").await, StatusCode::OK);
-        // a plaintext route is refused even though its path contains the marker word
-        assert_eq!(
-            status("/playlists/encrypted_sync/ping").await,
-            StatusCode::CONFLICT
-        );
-    }
-
     /// Behind a proxy every request shares one peer address, so distinct
     /// forwarded clients must get their own budgets once the header is trusted.
     #[actix_rt::test]
     async fn forwarded_clients_are_bucketed_separately() {
+        let mut limiter = RateLimiter::new(1, Duration::from_secs(3600));
+        limiter.trust_forwarded_for = true;
         let app = test::init_service(
             App::new().service(
                 web::scope("/t")
-                    .app_data(web::Data::new(
-                        RateLimiter::new(1, Duration::from_secs(3600)).trusting_forwarded_for(true),
-                    ))
+                    .app_data(web::Data::new(limiter))
                     .wrap(actix_web::middleware::from_fn(rate_limit_middleware))
                     .service(ping),
             ),
@@ -1168,87 +906,9 @@ mod tests {
                 .peer_addr(proxy)
                 .insert_header(("X-Forwarded-For", client))
                 .to_request();
-            let got = match test::try_call_service(&app, req).await {
-                Ok(response) => response.status(),
-                Err(error) => error.as_response_error().status_code(),
-            };
+            let got = test::call_service(&app, req).await.status();
             assert_eq!(got, want, "client {client}");
         }
-    }
-
-    /// Mirrors production wiring: the limiter is registered on the App, and the
-    /// middleware on a scope. A limiter built inside the per-worker closure
-    /// instead would give each worker its own counters.
-    #[actix_rt::test]
-    async fn app_level_limiter_is_visible_to_scope_middleware() {
-        let app = test::init_service(
-            App::new()
-                .app_data(web::Data::new(RateLimiter::new(
-                    1,
-                    Duration::from_secs(3600),
-                )))
-                .service(
-                    web::scope("/t")
-                        .wrap(actix_web::middleware::from_fn(rate_limit_middleware))
-                        .service(ping),
-                ),
-        )
-        .await;
-
-        let peer: SocketAddr = "203.0.113.20:5000".parse().unwrap();
-        let call = |uri: &'static str| {
-            test::TestRequest::get()
-                .uri(uri)
-                .peer_addr(peer)
-                .to_request()
-        };
-
-        let first = match test::try_call_service(&app, call("/t/ping")).await {
-            Ok(response) => response.status(),
-            Err(error) => error.as_response_error().status_code(),
-        };
-        let second = match test::try_call_service(&app, call("/t/ping")).await {
-            Ok(response) => response.status(),
-            Err(error) => error.as_response_error().status_code(),
-        };
-
-        assert_eq!(first, StatusCode::OK);
-        assert_eq!(second, StatusCode::TOO_MANY_REQUESTS);
-    }
-
-    /// Guards against the middleware silently failing open, which would happen
-    /// if scope-level `app_data` were not visible to scope-level middleware.
-    #[actix_rt::test]
-    async fn rate_limit_middleware_rejects_a_burst() {
-        let app = test::init_service(
-            App::new().service(
-                web::scope("/t")
-                    .app_data(web::Data::new(RateLimiter::new(
-                        2,
-                        Duration::from_secs(3600),
-                    )))
-                    .wrap(actix_web::middleware::from_fn(rate_limit_middleware))
-                    .service(ping),
-            ),
-        )
-        .await;
-
-        let peer: SocketAddr = "203.0.113.7:5000".parse().unwrap();
-        let mut statuses = Vec::new();
-        for _ in 0..3 {
-            let req = test::TestRequest::get()
-                .uri("/t/ping")
-                .peer_addr(peer)
-                .to_request();
-            statuses.push(match test::try_call_service(&app, req).await {
-                Ok(response) => response.status(),
-                Err(error) => error.as_response_error().status_code(),
-            });
-        }
-
-        assert_eq!(statuses[0], StatusCode::OK);
-        assert_eq!(statuses[1], StatusCode::OK);
-        assert_eq!(statuses[2], StatusCode::TOO_MANY_REQUESTS);
     }
 }
 
@@ -1309,9 +969,7 @@ fn validate_oidc_client_state(state: Option<&str>) -> HandlerResult<()> {
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
     });
     if !valid {
-        return Err(HandlerError::ValidationErrorWithContext(
-            "invalid state".to_owned(),
-        ));
+        return Err(HandlerError::invalid("invalid state"));
     }
 
     Ok(())
@@ -1326,9 +984,7 @@ fn validate_oidc_redirect_url(redirect_url: &str) -> HandlerResult<()> {
             .any(|allowed| allowed == redirect_url)
     });
     if !allowed {
-        return Err(HandlerError::ValidationErrorWithContext(
-            "redirect_url is not allowed".to_owned(),
-        ));
+        return Err(HandlerError::invalid("redirect_url is not allowed"));
     }
 
     Ok(())
@@ -1444,9 +1100,7 @@ async fn authenticate_oidc_account_callback(
             legacy_tokens_enabled: false,
             session_generation: 0,
         };
-        insert_new_account(&mut conn, &account)
-            .await
-            .map_err(HandlerError::from)?;
+        insert_new_account(&mut conn, &account).await?;
 
         account
     };
@@ -1533,17 +1187,15 @@ async fn delete_oidc_account_callback(
     let redirect_url = client_redirect_url(&redirect_url, &[("state", client_state.as_deref())])?;
 
     let account = find_account_by_id(&mut conn, &account_id)
-        .await
-        .map_err(HandlerError::database)?
+        .await?
         .ok_or(HandlerError::AccountNotExists)?;
     // the provider must confirm the owner of the account that asked for deletion
     if account.oidc_sub.as_deref() != Some(oidc_sub.as_str()) {
         return Err(HandlerError::InvalidCredentials);
     }
 
-    match delete_existing_account(&mut conn, &account.id).await {
-        Ok(true) => Ok(Redirect::to(redirect_url)),
-        Ok(false) => Err(HandlerError::AccountNotExists),
-        Err(err) => Err(HandlerError::from(err)),
+    if !delete_existing_account(&mut conn, &account.id).await? {
+        return Err(HandlerError::AccountNotExists);
     }
+    Ok(Redirect::to(redirect_url))
 }

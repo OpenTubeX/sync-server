@@ -12,13 +12,13 @@ use crate::{
             get_playlist_by_id_with_videos, get_playlist_video_count, get_playlists_by_account_id,
             remove_video_from_playlist, update_existing_playlist,
         },
-        quota::{count_playlist_videos, lock_account_quota},
+        quota::{count_playlist_videos, lock_account},
     },
     dto::{CreatePlaylist, CreateVideo, ExtendedPlaylist, PlaylistResponse},
     get_db_conn,
     handlers::{
-        HandlerError, HandlerResult, ScopedHandler, check_already_over_quota, check_bulk_size,
-        check_stored_rows, user::auth_middleware,
+        HandlerError, HandlerResult, ScopedHandler, check_bulk_size, check_stored_rows,
+        user::auth_middleware,
     },
     models::{Account, Playlist},
     validation::validate_videos,
@@ -57,9 +57,7 @@ async fn get_playlist(
     let mut conn = get_db_conn!(pool);
 
     let Some((playlist, videos)) =
-        get_playlist_by_id_with_videos(&mut conn, &playlist_id, &account.id)
-            .await
-            .map_err(HandlerError::database)?
+        get_playlist_by_id_with_videos(&mut conn, &playlist_id, &account.id).await?
     else {
         return Err(HandlerError::PlaylistNotExists);
     };
@@ -83,9 +81,7 @@ async fn get_playlist(
 async fn get_playlists(account: Account, pool: WebData) -> HandlerResult<impl Responder> {
     let mut conn = get_db_conn!(pool);
 
-    let playlists = get_playlists_by_account_id(&mut conn, &account.id)
-        .await
-        .map_err(HandlerError::database)?;
+    let playlists = get_playlists_by_account_id(&mut conn, &account.id).await?;
 
     let mut extended_playlists: Vec<ExtendedPlaylist> = vec![];
     for playlist in &playlists {
@@ -138,8 +134,7 @@ async fn get_owned_playlist_or_error(
     account_id: &str,
 ) -> HandlerResult<Playlist> {
     get_playlist_by_id(conn, playlist_id, account_id)
-        .await
-        .map_err(HandlerError::database)?
+        .await?
         .ok_or(HandlerError::PlaylistNotExists)
 }
 
@@ -185,10 +180,8 @@ async fn delete_playlist(
 
     get_owned_playlist_or_error(&mut conn, &playlist_id, &account.id).await?;
 
-    match delete_playlist_by_id(&mut conn, &playlist_id, &account.id).await {
-        Ok(()) => Ok(HttpResponse::Ok().json(())),
-        Err(err) => Err(HandlerError::from(err)),
-    }
+    delete_playlist_by_id(&mut conn, &playlist_id, &account.id).await?;
+    Ok(HttpResponse::Ok().json(()))
 }
 
 #[utoipa::path(responses((status = CREATED)), security(("api_jwt_token" = [])))]
@@ -207,7 +200,7 @@ async fn add_to_playlist(
 
     let mut conn = get_db_conn!(pool);
     get_owned_playlist_or_error(&mut conn, &playlist_id, &account.id).await?;
-    check_already_over_quota(count_playlist_videos(&mut conn, &account.id).await?)?;
+    check_stored_rows(count_playlist_videos(&mut conn, &account.id).await?)?;
     let verified = validate_videos(conn, &mut video_datas).await?;
     let channels: Vec<_> = izip!(&video_datas, &verified)
         .filter(|(_, verified)| verified.channel)
@@ -218,9 +211,7 @@ async fn add_to_playlist(
     let mut conn = get_db_conn!(pool);
     conn.transaction::<_, HandlerError, _>(async |conn| {
         let (playlist_id, account_id) = (&*playlist_id, &account.id);
-        lock_account_quota(conn, account_id)
-            .await
-            .map_err(HandlerError::database)?;
+        lock_account(conn, account_id).await?;
         // Re-check ownership: the earlier check happened before the RSS
         // round-trips, which can take seconds, so the playlist may have been
         // deleted since. Without this the inserts fail as an opaque database
@@ -236,15 +227,7 @@ async fn add_to_playlist(
                 .await?;
         }
 
-        // Authoritative check on the rows that now exist. Playlist members are
-        // upserts, so counting afterwards is the only way to charge for what
-        // was actually added; an error here rolls the batch back.
-        check_stored_rows(
-            count_playlist_videos(conn, account_id)
-                .await
-                .map_err(HandlerError::database)?,
-        )?;
-        Ok(())
+        check_stored_rows(count_playlist_videos(conn, account_id).await?)
     })
     .await?;
 
@@ -264,8 +247,6 @@ async fn remove_from_playlist(
 
     get_owned_playlist_or_error(&mut conn, &playlist_id, &account.id).await?;
 
-    match remove_video_from_playlist(&mut conn, &playlist_id, &account.id, &video_id).await {
-        Ok(()) => Ok(HttpResponse::Ok()),
-        Err(err) => Err(HandlerError::from(err)),
-    }
+    remove_video_from_playlist(&mut conn, &playlist_id, &account.id, &video_id).await?;
+    Ok(HttpResponse::Ok())
 }

@@ -85,7 +85,7 @@ async fn main() -> io::Result<()> {
         std::process::exit(1);
     }
 
-    if !CONFIG.has_dedicated_username_secret() {
+    if CONFIG.dedicated_username_secret().is_none() {
         log::warn!(
             "username_secret is not set, so account name hashes are derived from secret_key. \
              This means secret_key cannot be rotated without locking out every account. \
@@ -138,11 +138,10 @@ async fn main() -> io::Result<()> {
     // Built once and shared, because the closure below runs per worker. Building
     // it inside would give each worker separate counters, multiplying the
     // effective rate limit by the number of workers.
-    let rate_limiter = web::Data::new(
-        rate_limit::RateLimiter::default()
-            .trusting_forwarded_for(CONFIG.trust_forwarded_for)
-            .with_trusted_proxy_hops(CONFIG.trusted_proxy_hops),
-    );
+    let mut rate_limiter = rate_limit::RateLimiter::default();
+    rate_limiter.trust_forwarded_for = CONFIG.trust_forwarded_for;
+    rate_limiter.trusted_proxy_hops = CONFIG.trusted_proxy_hops;
+    let rate_limiter = web::Data::new(rate_limiter);
 
     HttpServer::new(move || {
         let (app, generated_api) = App::new()
@@ -207,8 +206,10 @@ fn configure_api_routes(config: &mut ServiceConfig<'_>) {
     config.service(utoipa_actix_web::scope(BASE_API_PATH).configure(configure_v1_routes));
 }
 
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(test)]
 mod route_tests;
+#[cfg(test)]
+mod test_support;
 
 #[cfg(feature = "sqlite")]
 async fn connect_sqlite(url: &str) -> diesel::ConnectionResult<DbConnection> {
@@ -459,15 +460,7 @@ mod tests {
 
     #[cfg(feature = "sqlite")]
     fn foreign_keys_enabled(conn: &mut diesel::SqliteConnection) -> bool {
-        use diesel::RunQueryDsl;
-
-        diesel::sql_query(
-            "SELECT COUNT(*) AS count FROM pragma_foreign_keys WHERE foreign_keys = 1",
-        )
-        .get_result::<RowCount>(conn)
-        .unwrap()
-        .count
-            == 1
+        table_count(conn, "pragma_foreign_keys WHERE foreign_keys = 1") == 1
     }
 
     #[test]
@@ -535,31 +528,16 @@ mod tests {
     #[cfg(feature = "sqlite")]
     #[test]
     fn playback_speed_retirement_preserves_encrypted_data_and_can_be_reverted() {
-        use diesel::RunQueryDsl;
         use diesel_migrations::MigrationHarness;
 
         let mut conn = database_before_playback_speed_retirement();
         conn.run_pending_migrations(super::MIGRATIONS).unwrap();
-        assert_eq!(
-            diesel::sql_query(
-                "SELECT COUNT(*) AS count FROM sqlite_master WHERE name = 'channel_playback_speed'"
-            )
-            .get_result::<RowCount>(&mut conn)
-            .unwrap()
-            .count,
-            0
-        );
+        let playback_speed_table = "sqlite_master WHERE name = 'channel_playback_speed'";
+        assert_eq!(table_count(&mut conn, playback_speed_table), 0);
         assert_eq!(table_count(&mut conn, "encrypted_sync"), 2);
         assert_eq!(table_count(&mut conn, "encrypted_sync_single_document"), 1);
         // Later migrations are reverted first.
-        while diesel::sql_query(
-            "SELECT COUNT(*) AS count FROM sqlite_master WHERE name = 'channel_playback_speed'",
-        )
-        .get_result::<RowCount>(&mut conn)
-        .unwrap()
-        .count
-            == 0
-        {
+        while table_count(&mut conn, playback_speed_table) == 0 {
             conn.revert_last_migration(super::MIGRATIONS).unwrap();
         }
         assert_eq!(table_count(&mut conn, "channel_playback_speed"), 0);

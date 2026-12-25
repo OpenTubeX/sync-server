@@ -5,7 +5,7 @@ use utoipa_actix_web::scope;
 use crate::{
     DbConnection, WebData,
     database::{
-        quota::{count_subscriptions, lock_account_quota},
+        quota::{count_subscriptions, lock_account},
         subscription::{
             add_subscription_by_account_id, get_subscription_channel_by_account_id,
             get_subscriptions_by_account_id, remove_subscription_by_account_id,
@@ -21,8 +21,8 @@ use crate::{
     dto::ExtendedSubscriptionGroup,
     get_db_conn,
     handlers::{
-        HandlerError, HandlerResult, ScopedHandler, check_already_over_quota, check_bulk_size,
-        check_stored_rows, user::auth_middleware,
+        HandlerError, HandlerResult, ScopedHandler, check_bulk_size, check_stored_rows,
+        user::auth_middleware,
     },
     models::{Account, Channel, SubscriptionGroup},
     validation::validate_channels,
@@ -64,9 +64,7 @@ impl ScopedHandler for SubscriptionsHandler {
 async fn get_subscriptions(account: Account, pool: WebData) -> HandlerResult<impl Responder> {
     let mut conn = get_db_conn!(pool);
 
-    let subscriptions = get_subscriptions_by_account_id(&mut conn, &account.id)
-        .await
-        .map_err(HandlerError::database)?;
+    let subscriptions = get_subscriptions_by_account_id(&mut conn, &account.id).await?;
 
     Ok(HttpResponse::Ok().json(subscriptions))
 }
@@ -84,32 +82,28 @@ async fn subscribe_bulk(
     // cannot deadlock on PostgreSQL.
     channels.sort_by(|a, b| a.id.cmp(&b.id));
 
+    store_subscriptions(&pool, &account.id, channels).await?;
+    Ok(HttpResponse::Ok())
+}
+
+async fn store_subscriptions(
+    pool: &WebData,
+    account_id: &str,
+    mut channels: Vec<Channel>,
+) -> HandlerResult<()> {
     let mut conn = get_db_conn!(pool);
-    check_already_over_quota(count_subscriptions(&mut conn, &account.id).await?)?;
+    check_stored_rows(count_subscriptions(&mut conn, account_id).await?)?;
     validate_channels(conn, &mut channels).await?;
 
     let mut conn = get_db_conn!(pool);
     conn.transaction::<_, HandlerError, _>(async |conn| {
-        lock_account_quota(conn, &account.id)
-            .await
-            .map_err(HandlerError::database)?;
+        lock_account(conn, account_id).await?;
         for channel in &channels {
-            add_subscription_by_account_id(conn, channel, &account.id).await?;
+            add_subscription_by_account_id(conn, channel, account_id).await?;
         }
-
-        // Authoritative check on the rows that now exist. Subscriptions are
-        // upserts, so counting afterwards is the only way to charge for what
-        // was actually added; an error here rolls the batch back.
-        check_stored_rows(
-            count_subscriptions(conn, &account.id)
-                .await
-                .map_err(HandlerError::database)?,
-        )?;
-        Ok(())
+        check_stored_rows(count_subscriptions(conn, account_id).await?)
     })
-    .await?;
-
-    Ok(HttpResponse::Ok())
+    .await
 }
 
 #[utoipa::path(responses((status = OK, body = Channel)), security(("api_jwt_token" = [])))]
@@ -121,12 +115,9 @@ async fn get_subscription(
 ) -> HandlerResult<impl Responder> {
     let mut conn = get_db_conn!(pool);
 
-    match get_subscription_channel_by_account_id(&mut conn, &account.id, &channel_id).await {
-        Ok(channel) => match channel {
-            Some(channel) => Ok(HttpResponse::Ok().json(channel)),
-            None => Err(HandlerError::NotSubscribed),
-        },
-        Err(err) => Err(HandlerError::from(err)),
+    match get_subscription_channel_by_account_id(&mut conn, &account.id, &channel_id).await? {
+        Some(channel) => Ok(HttpResponse::Ok().json(channel)),
+        None => Err(HandlerError::NotSubscribed),
     }
 }
 
@@ -137,31 +128,7 @@ async fn subscribe(
     pool: WebData,
     channel: web::Json<Channel>,
 ) -> HandlerResult<impl Responder> {
-    let mut channel = channel.into_inner();
-
-    let mut conn = get_db_conn!(pool);
-    check_already_over_quota(count_subscriptions(&mut conn, &account.id).await?)?;
-    validate_channels(conn, std::slice::from_mut(&mut channel)).await?;
-
-    let mut conn = get_db_conn!(pool);
-    // Mirrors the bulk path: without an authoritative post-write check inside a
-    // transaction, concurrent single subscribes each see an under-quota count and
-    // can together push the account past the limit.
-    conn.transaction::<_, HandlerError, _>(async |conn| {
-        let (channel, account_id) = (&channel, &account.id);
-        lock_account_quota(conn, account_id)
-            .await
-            .map_err(HandlerError::database)?;
-        add_subscription_by_account_id(conn, channel, account_id).await?;
-        check_stored_rows(
-            count_subscriptions(conn, account_id)
-                .await
-                .map_err(HandlerError::database)?,
-        )?;
-        Ok(())
-    })
-    .await?;
-
+    store_subscriptions(&pool, &account.id, vec![channel.into_inner()]).await?;
     Ok(HttpResponse::Ok())
 }
 
@@ -174,15 +141,11 @@ async fn unsubscribe(
 ) -> HandlerResult<impl Responder> {
     let mut conn = get_db_conn!(pool);
 
-    remove_subscription_by_account_id(&mut conn, &channel_id, &account.id)
-        .await
-        .map_err(HandlerError::database)?;
+    remove_subscription_by_account_id(&mut conn, &channel_id, &account.id).await?;
 
     // now that the user no longer subscribed to the channel, the channel may also no
     // longer be part of any subscription groups, so we auto-wipe it from all groups
-    remove_channel_from_all_subscription_groups(&mut conn, &channel_id, &account.id)
-        .await
-        .map_err(HandlerError::database)?;
+    remove_channel_from_all_subscription_groups(&mut conn, &channel_id, &account.id).await?;
 
     Ok(HttpResponse::Ok())
 }
@@ -218,16 +181,13 @@ async fn get_subscription_group(
 ) -> HandlerResult<impl Responder> {
     let mut conn = get_db_conn!(pool);
 
-    let Some(group) = get_subscription_group_by_id(&mut conn, &subscription_group_id, &account.id)
-        .await
-        .map_err(HandlerError::database)?
+    let Some(group) =
+        get_subscription_group_by_id(&mut conn, &subscription_group_id, &account.id).await?
     else {
         return Err(HandlerError::SubscriptionGroupNotFound);
     };
 
-    let channels = get_subscription_group_channels_by_id(&mut conn, &subscription_group_id)
-        .await
-        .map_err(HandlerError::database)?;
+    let channels = get_subscription_group_channels_by_id(&mut conn, &subscription_group_id).await?;
 
     let extended_subscription_group = ExtendedSubscriptionGroup { group, channels };
     Ok(HttpResponse::Ok().json(extended_subscription_group))
@@ -246,10 +206,8 @@ async fn create_subscription_group(
     subscription_group.id = uuid::Uuid::now_v7().to_string();
     subscription_group.account_id = account.id;
 
-    match create_new_subscription_group(&mut conn, subscription_group).await {
-        Ok(group) => Ok(HttpResponse::Ok().json(group)),
-        Err(err) => Err(HandlerError::from(err)),
-    }
+    let group = create_new_subscription_group(&mut conn, subscription_group).await?;
+    Ok(HttpResponse::Ok().json(group))
 }
 
 #[utoipa::path(responses((status = OK, body = SubscriptionGroup)), security(("api_jwt_token" = [])))]
@@ -282,10 +240,8 @@ async fn delete_subscription_group(
 ) -> HandlerResult<impl Responder> {
     let mut conn = get_db_conn!(pool);
 
-    match delete_subscription_group_by_id(&mut conn, &subscription_group_id, &account.id).await {
-        Ok(_) => Ok(HttpResponse::Ok()),
-        Err(err) => Err(HandlerError::from(err)),
-    }
+    delete_subscription_group_by_id(&mut conn, &subscription_group_id, &account.id).await?;
+    Ok(HttpResponse::Ok())
 }
 
 async fn verify_is_subscription_group_owner(
@@ -294,8 +250,7 @@ async fn verify_is_subscription_group_owner(
     account_id: &str,
 ) -> HandlerResult<()> {
     if get_subscription_group_by_id(conn, subscription_group_id, account_id)
-        .await
-        .map_err(HandlerError::database)?
+        .await?
         .is_none()
     {
         return Err(HandlerError::SubscriptionGroupNotFound);
@@ -316,9 +271,8 @@ async fn add_to_subscription_group(
 
     verify_is_subscription_group_owner(&mut conn, &subscription_group_id, &account.id).await?;
 
-    let subscription = get_subscription_channel_by_account_id(&mut conn, &account.id, &channel_id)
-        .await
-        .map_err(HandlerError::database)?;
+    let subscription =
+        get_subscription_channel_by_account_id(&mut conn, &account.id, &channel_id).await?;
     if subscription.is_none() {
         return Err(HandlerError::SubscribeBeforeChannelGroup);
     }
@@ -326,9 +280,7 @@ async fn add_to_subscription_group(
     // we don't have to update the channel information in the database because we can assume that it's already
     // up to date, given that the user already subscribed to that channel
 
-    add_channel_to_subscription_group(&mut conn, &subscription_group_id, &channel_id)
-        .await
-        .map_err(HandlerError::database)?;
+    add_channel_to_subscription_group(&mut conn, &subscription_group_id, &channel_id).await?;
 
     Ok(HttpResponse::Ok())
 }
@@ -345,10 +297,6 @@ async fn remove_from_subscription_group(
 
     verify_is_subscription_group_owner(&mut conn, &subscription_group_id, &account.id).await?;
 
-    match remove_channel_from_subscription_group(&mut conn, &subscription_group_id, &channel_id)
-        .await
-    {
-        Ok(_) => Ok(HttpResponse::Ok()),
-        Err(err) => Err(HandlerError::from(err)),
-    }
+    remove_channel_from_subscription_group(&mut conn, &subscription_group_id, &channel_id).await?;
+    Ok(HttpResponse::Ok())
 }

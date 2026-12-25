@@ -21,25 +21,33 @@ permissions:
 
 jobs:
   test:
-    name: Test Suite
+    name: Test Suite (${{ matrix.backend }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        rust:
-          - stable
-          - beta
-          - nightly
+        backend:
+          - sqlite
+          - postgres
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: ci-only
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup update ${{ matrix.rust }} && rustup default ${{ matrix.rust }}
+      - run: rustup update stable && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-default-features --features ${{ matrix.backend }}
         env:
           # Tests read the server config, which requires these to be set.
           SECRET_KEY: ci-only-secret-key-that-signs-nothing-real
           DATABASE_URL: ":memory:"
+          TEST_DATABASE_URL: postgres://postgres:ci-only@localhost:5432/postgres
 
   fmt:
     name: Rustfmt
@@ -61,3 +69,4 @@ jobs:
       - run: rustup update stable && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked --no-default-features --features postgres -- -D warnings

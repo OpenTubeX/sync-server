@@ -14,13 +14,13 @@ pub mod watch_history;
 
 type DbError = diesel::result::Error;
 
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(test)]
 mod ownership_tests;
 
 pub mod sync_event;
 
-/// A migrated WAL database file, for tests that need a second connection to
-/// hold the write lock.
+/// A migrated WAL database file with [`crate::test_support::ACCOUNTS`], for
+/// tests that need a second connection to hold the write lock.
 #[cfg(all(test, feature = "sqlite"))]
 pub struct TestFileDatabase {
     url: String,
@@ -44,7 +44,7 @@ impl TestFileDatabase {
         conn.spawn_blocking(|conn| {
             conn.batch_execute("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
             conn.run_pending_migrations(crate::MIGRATIONS).unwrap();
-            Ok(())
+            conn.batch_execute(crate::test_support::ACCOUNTS)
         })
         .await
         .unwrap();
