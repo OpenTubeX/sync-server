@@ -1,6 +1,6 @@
 # OpenTubeX Sync Server Privacy Policy
 
-Last updated: December 26, 2026
+Last updated: December 28, 2026
 
 This policy applies to the public OpenTubeX sync server at
 [sync.opentubex.org](https://sync.opentubex.org), also reachable as
@@ -58,9 +58,11 @@ issued before sessions were introduced, it derives the session and device IDs
 from a SHA-256 hash of the token.
 
 **Sync metadata.** For each collection, its name, revision, and padded size.
-Compatible clients upload small changes instead of a whole collection. These
-are padded in smaller blocks, so their number and size show roughly how much
-changed.
+Newer clients pad collections to 4 KiB, 16 KiB, or multiples of 64 KiB, and
+older ones only to multiples of 64 KiB, so the size shows roughly how much a
+collection holds. Compatible clients upload small changes instead of a whole
+collection. These are padded in smaller blocks, so their number and size show
+roughly how much changed.
 
 **Activity and device request metadata.** An event ID, the creation and expiry
 times, the padded size, and for device requests, the receiving device's ID.

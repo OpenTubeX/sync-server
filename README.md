@@ -11,11 +11,11 @@ OpenTubeX clients encrypt everything they sync with a separate privacy
 passphrase before uploading it. The server stores each collection as an opaque,
 revisioned document.
 
-| The server can see                                              | The server cannot see                          |
-| --------------------------------------------------------------- | ---------------------------------------------- |
-| Account activity and request timing                             | Synced data, such as subscriptions and history |
-| Client IP addresses                                             | Device names and platforms                     |
-| Collection names and approximate size (padded to 64 KiB blocks) | The privacy passphrase or key                  |
+| The server can see                                                              | The server cannot see                          |
+| ------------------------------------------------------------------------------- | ---------------------------------------------- |
+| Account activity and request timing                                             | Synced data, such as subscriptions and history |
+| Client IP addresses                                                             | Device names and platforms                     |
+| Collection names and approximate size (padded to 4, 16, or multiples of 64 KiB) | The privacy passphrase or key                  |
 
 Older clients can still use the LibreTube-compatible plaintext endpoints. Once
 an account uploads its first encrypted collection:
