@@ -69,6 +69,7 @@ pub(crate) fn sync_capabilities() -> SyncCapabilities {
         seen_posts: 1,
         watch_stats: 1,
         live_reminders: 1,
+        // Deprecated: will be removed on 2027-01-31 with its collection.
         external_media_positions: 1,
         seen_rss_items: 1,
         notification_dismissals: 1,
@@ -147,6 +148,7 @@ fn collection_limit(collection: &str) -> HandlerResult<usize> {
         // Per-device watch time totals are merged by clients.
         "watchStats" | "liveReminders" => Ok(8 * MEBIBYTE),
         // Playback positions of media opened by URL instead of from YouTube.
+        // Deprecated: will be removed on 2027-01-31. Clients use `history` now.
         "externalMediaPositions" => Ok(16 * MEBIBYTE),
         // Deletions devices confirmed, so other devices apply them without asking.
         "syncDeletions" => Ok(16 * MEBIBYTE),
